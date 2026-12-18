@@ -331,3 +331,27 @@ void macdrv_flush_opengl_context(WineOpenGLContext *context)
     [context flushBuffer];
 }
 }
+
+/***********************************************************************
+ *              macdrv_present_opengl_front_buffer
+ *
+ * Shows what was drawn to the front buffer and flushed with glFlush().
+ */
+void macdrv_present_opengl_front_buffer(WineOpenGLContext *context)
+{
+@autoreleasepool
+{
+    /* Before macOS 10.12 (no IOSurface class) the context draws to a window
+       server surface, and its front buffer is what is on screen: glFlush()
+       already put the front buffer drawing there. -flushBuffer would swap
+       in the back buffer, which the program never drew, so programs that
+       draw only to the front buffer (like ddraw in windowed mode) flicker
+       between their output and garbage. */
+    if (!NSClassFromString(@"IOSurface"))
+    {
+        macdrv_update_opengl_context(context);
+        return;
+    }
+    macdrv_flush_opengl_context(context);
+}
+}

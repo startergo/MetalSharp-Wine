@@ -1743,7 +1743,8 @@ static void macdrv_surface_flush(struct opengl_drawable *base, UINT flags)
     if (flags & GL_FLUSH_UPDATED) macdrv_context_select_drawable(context, base);
     if (flags & GL_FLUSH_PRESENT)
     {
-        macdrv_flush_opengl_context(context->context);
+        /* GL_FLUSH_PRESENT: the program drew to the front buffer and flushed */
+        macdrv_present_opengl_front_buffer(context->context);
         client_surface_present(base->client);
     }
 }
