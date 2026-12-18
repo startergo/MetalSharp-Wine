@@ -96,7 +96,7 @@ NEWLINE                 (\n)|(\r\n)
 
 COMMA                   ","
 
-IMMVAL                  (([0-9]+\.?)|([0-9]*\.[0-9]+))(f)?
+IMMVAL                  (([0-9]+\.?)|([0-9]*\.[0-9]+))([eE][-+]?[0-9]+)?(f)?
 
 ANY                     (.)
 
@@ -258,7 +258,7 @@ vs\.1\.0|vs_1_0         {return VER_VS10;       }
 vs\.1\.1|vs_1_1         {return VER_VS11;       }
 
 vs\.2\.0|vs_2_0         {return VER_VS20;       }
-vs\.2\.x|vs_2_x         {return VER_VS2X;       }
+vs\.2\.x|vs_2_x|vs_2_1       {return VER_VS2X;       }
 vs\.3\.0|vs_3_0         {return VER_VS30;       }
 
 ps\.1\.0|ps_1_0         {return VER_PS10;       }
@@ -268,7 +268,7 @@ ps\.1\.3|ps_1_3         {return VER_PS13;       }
 ps\.1\.4|ps_1_4         {return VER_PS14;       }
 
 ps\.2\.0|ps_2_0         {return VER_PS20;       }
-ps\.2\.x|ps_2_x         {return VER_PS2X;       }
+ps\.2\.x|ps_2_x|ps_2_1       {return VER_PS2X;       }
 ps\.3\.0|ps_3_0         {return VER_PS30;       }
 
 {DOT}                   {return yytext[0];      }
@@ -315,7 +315,7 @@ ps\.3\.0|ps_3_0         {return VER_PS30;       }
 
 {IMMVAL}                {
                             asmshader_lval.immval.val = atof(yytext);
-                            asmshader_lval.immval.integer = ((strstr(yytext, ".") == NULL) && (strstr(yytext, "f") == NULL));
+                            asmshader_lval.immval.integer = !strpbrk(yytext, ".eEf");
                             return IMMVAL;
                         }
 true                    {

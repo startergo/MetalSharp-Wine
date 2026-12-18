@@ -142,8 +142,9 @@ struct bwriter_shader
     struct samplerdecl      *samplers;
     unsigned int            num_samplers;
 
-    /* Are special pixel shader 3.0 registers declared? */
-    BOOL                    vPos, vFace;
+    /* Write masks of the declared pixel shader 3.0 vPos and vFace registers,
+     * or 0 if they aren't declared. */
+    uint32_t                vPos, vFace;
 
     /* Array of shader instructions - The shader code itself */
     struct instruction      **instr;
