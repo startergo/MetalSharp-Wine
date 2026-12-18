@@ -2208,8 +2208,30 @@ static const struct bytecode_backend ps_2_x_backend = {
     ps_2_x_handlers
 };
 
+static void write_misc_declarations(struct bc_writer *writer, const struct bwriter_shader *shader,
+        struct bytecode_buffer *buffer)
+{
+    struct declaration decls[2];
+    unsigned int num = 0;
+
+    memset(decls, 0, sizeof(decls));
+    if (shader->vPos)
+    {
+        decls[num].regnum = 0;
+        decls[num++].writemask = shader->vPos;
+    }
+    if (shader->vFace)
+    {
+        decls[num].regnum = 1;
+        decls[num++].writemask = shader->vFace;
+    }
+    write_declarations(writer, buffer, decls, num, BWRITERSPR_MISCTYPE);
+}
+
 static void sm_3_header(struct bc_writer *This, const struct bwriter_shader *shader, struct bytecode_buffer *buffer) {
     write_declarations(This, buffer, shader->inputs, shader->num_inputs, BWRITERSPR_INPUT);
+    if (shader->type == ST_PIXEL)
+        write_misc_declarations(This, shader, buffer);
     write_declarations(This, buffer, shader->outputs, shader->num_outputs, BWRITERSPR_OUTPUT);
     write_constF(shader, buffer, TRUE);
     write_constB(shader, buffer, TRUE);

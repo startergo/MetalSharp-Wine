@@ -42,6 +42,32 @@ static void asmshader_error(char const *s) {
     set_parse_status(&asm_ctx.status, PARSE_ERR);
 }
 
+/* Declarations of the ps_3_0 vPos and vFace registers. regnum is 0 for vPos and 1 for vFace. */
+static void asmparser_dcl_misc(struct asm_parser *ctx, unsigned int regnum, uint32_t mod, uint32_t shift,
+        uint32_t writemask)
+{
+    if (!ctx->shader)
+        return;
+    if (ctx->shader->type != ST_PIXEL || ctx->shader->major_version != 3)
+    {
+        asmparser_message(ctx, "Line %u: Declaration of %s is only supported in PS 3.0\n",
+                          ctx->line_no, regnum ? "vFace" : "vPos");
+        set_parse_status(&ctx->status, PARSE_ERR);
+        return;
+    }
+    if (mod || shift)
+    {
+        asmparser_message(ctx, "Line %u: Modifiers are not allowed in a %s declaration\n",
+                          ctx->line_no, regnum ? "vFace" : "vPos");
+        set_parse_status(&ctx->status, PARSE_ERR);
+        return;
+    }
+    if (regnum)
+        ctx->shader->vFace = writemask;
+    else
+        ctx->shader->vPos = writemask;
+}
+
 static void set_rel_reg(struct shader_reg *reg, struct rel_reg *rel) {
     /* We can have an additional offset without true relative addressing
      * ex. c2[ 4 ] */
@@ -300,6 +326,7 @@ int asmshader_lex(void);
 %type <comptype> comp
 %type <declaration> dclusage
 %type <reg> dcl_inputreg
+%type <regnum> dcl_miscreg
 %type <samplertype> sampdcl
 %type <rel_reg> rel_reg
 %type <reg> predicate
@@ -675,6 +702,16 @@ instruction:          INSTR_ADD omods dreg ',' sregs
                                 reg.srcmod = 0;
                                 reg.writemask = $4;
                                 asm_ctx.funcs->dcl_input(&asm_ctx, 0, 0, $2.mod, &reg);
+                            }
+                    | INSTR_DCL omods dcl_miscreg
+                            {
+                                TRACE("Misc reg declaration\n");
+                                asmparser_dcl_misc(&asm_ctx, $3, $2.mod, $2.shift, BWRITERSP_WRITEMASK_ALL);
+                            }
+                    | INSTR_DCL omods dcl_miscreg writemask
+                            {
+                                TRACE("Misc reg declaration\n");
+                                asmparser_dcl_misc(&asm_ctx, $3, $2.mod, $2.shift, $4);
                             }
                     | INSTR_DCL sampdcl omods REG_SAMPLER
                             {
@@ -1659,6 +1696,15 @@ dcl_inputreg:         REG_INPUT
                     | REG_TEXTURE
                         {
                             $$.regnum = $1; $$.type = BWRITERSPR_TEXTURE;
+                        }
+
+dcl_miscreg:          REG_VPOS
+                        {
+                            $$ = 0;
+                        }
+                    | REG_VFACE
+                        {
+                            $$ = 1;
                         }
 
 sampdcl:              SAMPTYPE_1D
