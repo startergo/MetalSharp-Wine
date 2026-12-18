@@ -2043,20 +2043,24 @@ unsigned short float_32_to_16(const float in)
  * regular number - e.g., 0x7fff is converted to 131008.0 and 0xffff to -131008.0. */
 float float_16_to_32(const unsigned short in)
 {
-    const unsigned short s = (in & 0x8000);
-    const unsigned short e = (in & 0x7C00) >> 10;
-    const unsigned short m = in & 0x3FF;
-    const float sgn = (s ? -1.0f : 1.0f);
+    const unsigned int s = (unsigned int)(in & 0x8000) << 16;
+    const unsigned int e = (in & 0x7c00) >> 10;
+    const unsigned int m = in & 0x3ff;
+    union { float f; unsigned int u; } ret;
 
-    if (e == 0)
+    /* Build the result from bits instead of calling powf(), which made
+     * D3DXFloat16To32Array dominate 3DMark06's HDR tests. */
+    if (!e)
     {
-        if (m == 0) return sgn * 0.0f; /* +0.0 or -0.0 */
-        else return sgn * powf(2, -14.0f) * (m / 1024.0f);
+        /* Zero or denormal: m * 2^-24 is exact. */
+        ret.f = m * (1.0f / 16777216.0f);
+        ret.u |= s;
     }
     else
     {
-        return sgn * powf(2, e - 15.0f) * (1.0f + (m / 1024.0f));
+        ret.u = s | ((e + 112) << 23) | (m << 13);
     }
+    return ret.f;
 }
 
 struct argb_conversion_info
