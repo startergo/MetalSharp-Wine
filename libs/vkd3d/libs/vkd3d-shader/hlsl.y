@@ -4623,13 +4623,77 @@ static bool intrinsic_noise(struct hlsl_ctx *ctx,
     return !!add_expr(ctx, params->instrs, HLSL_OP1_NOISE, args, ret_type, loc);
 }
 
+/* If "node" is a numeric constant whose components all hold the same whole
+ * number from 2 to 4, return that number, otherwise 0. */
+static unsigned int get_small_integer_exponent(const struct hlsl_ir_node *node)
+{
+    const struct hlsl_ir_constant *constant;
+    unsigned int i, count, n = 0;
+    double value;
+
+    if (node->type != HLSL_IR_CONSTANT || !hlsl_is_numeric_type(node->data_type))
+        return 0;
+    constant = hlsl_ir_constant(node);
+    if (!(count = hlsl_type_component_count(node->data_type)) || count > 4)
+        return 0;
+
+    for (i = 0; i < count; ++i)
+    {
+        switch (node->data_type->e.numeric.type)
+        {
+            case HLSL_TYPE_FLOAT:
+            case HLSL_TYPE_HALF:
+                value = constant->value.u[i].f;
+                break;
+            case HLSL_TYPE_DOUBLE:
+                value = constant->value.u[i].d;
+                break;
+            case HLSL_TYPE_INT:
+                value = constant->value.u[i].i;
+                break;
+            case HLSL_TYPE_UINT:
+            case HLSL_TYPE_MIN16UINT:
+                value = constant->value.u[i].u;
+                break;
+            default:
+                return 0;
+        }
+        if (value != 2.0 && value != 3.0 && value != 4.0)
+            return 0;
+        if (i && value != n)
+            return 0;
+        n = value;
+    }
+    return n;
+}
+
 static bool intrinsic_pow(struct hlsl_ctx *ctx,
         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
     struct hlsl_ir_node *log, *mul;
+    unsigned int n;
+
+    /* Like the native compiler, expand pow() with a small whole-number constant
+     * exponent into multiplications. This keeps the result defined for a negative
+     * base: pow(-0.5, 2) is 0.25, where exp2(2 * log2(-0.5)) is NaN, and the
+     * NaN would make constant folding reject the shader. */
+    n = get_small_integer_exponent(params->args[1]);
 
     if (!elementwise_intrinsic_float_convert_args(ctx, params, loc))
         return false;
+
+    if (n)
+    {
+        struct hlsl_ir_node *base = params->args[0], *square;
+
+        if (!(square = add_binary_arithmetic_expr(ctx, params->instrs, HLSL_OP2_MUL, base, base, loc)))
+            return false;
+        if (n == 2)
+            return true;
+        if (n == 3)
+            return !!add_binary_arithmetic_expr(ctx, params->instrs, HLSL_OP2_MUL, square, base, loc);
+        return !!add_binary_arithmetic_expr(ctx, params->instrs, HLSL_OP2_MUL, square, square, loc);
+    }
 
     if (!(log = add_unary_arithmetic_expr(ctx, params->instrs, HLSL_OP1_LOG2, params->args[0], loc)))
         return NULL;
