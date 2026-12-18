@@ -654,6 +654,7 @@ extern void macdrv_dispose_opengl_context(WineOpenGLContext *context);
 extern void macdrv_make_context_current(WineOpenGLContext *context, WineContentView *view, CGRect r);
 extern void macdrv_update_opengl_context(WineOpenGLContext *context);
 extern void macdrv_flush_opengl_context(WineOpenGLContext *context);
+extern void macdrv_present_opengl_front_buffer(WineOpenGLContext *context);
 
 
 /* systray / status item */
