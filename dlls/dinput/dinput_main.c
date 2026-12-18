@@ -465,6 +465,7 @@ void dinput_hooks_unacquire_device( IDirectInputDevice8W *iface )
     struct dinput_device *impl = impl_from_IDirectInputDevice8W( iface );
 
     EnterCriticalSection( &dinput_hook_crit );
+    unhook_device_window_foreground_changes( impl );
     list_remove( &impl->entry );
     LeaveCriticalSection( &dinput_hook_crit );
 
