@@ -1341,7 +1341,7 @@ bool macdrv_client_surface_acquire_metal_swapchain(struct macdrv_client_surface 
  */
 void macdrv_SetDesktopWindow(HWND hwnd)
 {
-    static pthread_once_t app_icon_once = PTHREAD_ONCE_INIT;
+    static LONG app_icon_set;
     unsigned int width, height;
 
     TRACE("%p\n", hwnd);
@@ -1376,7 +1376,10 @@ void macdrv_SetDesktopWindow(HWND hwnd)
         SERVER_END_REQ;
     }
 
-    pthread_once(&app_icon_once, set_app_icon);
+    /* Set the app icon once, but don't make later callers wait for it: loading the
+       icon calls back into PE code, which may need the loader lock that a thread
+       creating its desktop window while loading a DLL already holds. */
+    if (!InterlockedCompareExchange(&app_icon_set, 1, 0)) set_app_icon();
 }
 
 #define WM_WINE_NOTIFY_ACTIVITY WM_USER
