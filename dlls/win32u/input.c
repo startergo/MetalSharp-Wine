@@ -2071,6 +2071,16 @@ BOOL WINAPI NtUserReleaseCapture(void)
     return set_capture_window( 0, 0, &previous );
 }
 
+/* Send an activation or focus message. Like Windows, don't make the caller wait for another
+ * thread: it may not be processing messages. 3DMark Vantage attaches its GUI thread's
+ * input to its test thread and activates the test window there while the GUI thread
+ * only waits for the test, so a blocking WM_NCACTIVATE to the GUI window hangs both. */
+static void send_activation_message( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    if (is_current_thread_window( hwnd )) send_message( hwnd, msg, wparam, lparam );
+    else send_notify_message( hwnd, msg, wparam, lparam, FALSE );
+}
+
 /*****************************************************************
  *		set_focus_window
  *
@@ -2093,11 +2103,11 @@ static HWND set_focus_window( HWND hwnd )
 
     if (previous)
     {
-        send_message( previous, WM_KILLFOCUS, (WPARAM)hwnd, 0 );
+        send_activation_message( previous, WM_KILLFOCUS, (WPARAM)hwnd, 0 );
 
         ime_hwnd = get_default_ime_window( previous );
         if (ime_hwnd)
-            send_message( ime_hwnd, WM_IME_INTERNAL, IME_INTERNAL_DEACTIVATE,
+            send_activation_message( ime_hwnd, WM_IME_INTERNAL, IME_INTERNAL_DEACTIVATE,
                           HandleToUlong(previous) );
 
         if (hwnd != get_focus()) return previous;  /* changed by the message */
@@ -2106,12 +2116,12 @@ static HWND set_focus_window( HWND hwnd )
     {
         ime_hwnd = get_default_ime_window( hwnd );
         if (ime_hwnd)
-            send_message( ime_hwnd, WM_IME_INTERNAL, IME_INTERNAL_ACTIVATE,
+            send_activation_message( ime_hwnd, WM_IME_INTERNAL, IME_INTERNAL_ACTIVATE,
                           HandleToUlong(hwnd) );
 
         NtUserNotifyWinEvent( EVENT_OBJECT_FOCUS, hwnd, OBJID_CLIENT, 0 );
 
-        send_message( hwnd, WM_SETFOCUS, (WPARAM)previous, 0 );
+        send_activation_message( hwnd, WM_SETFOCUS, (WPARAM)previous, 0 );
     }
     return previous;
 }
@@ -2119,16 +2129,6 @@ static HWND set_focus_window( HWND hwnd )
 /*******************************************************************
  *		set_active_window
  */
-/* Send an activation message. Like Windows, don't make the caller wait for another
- * thread: it may not be processing messages. 3DMark Vantage attaches its GUI thread's
- * input to its test thread and activates the test window there while the GUI thread
- * only waits for the test, so a blocking WM_NCACTIVATE to the GUI window hangs both. */
-static void send_activation_message( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
-{
-    if (is_current_thread_window( hwnd )) send_message( hwnd, msg, wparam, lparam );
-    else send_notify_message( hwnd, msg, wparam, lparam, FALSE );
-}
-
 BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new_active_thread_id )
 {
     HWND previous = get_active_window();
