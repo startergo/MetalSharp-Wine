@@ -336,6 +336,8 @@ struct d3dx_image
     PALETTEENTRY *image_palette;
 
     enum d3dx_image_file_format image_file_format;
+    /* DXGI format from a DXT10 DDS header, which may be an sRGB variant of format. */
+    uint32_t dxgi_format;
 };
 
 HRESULT d3dx_image_init(const void *src_data, uint32_t src_data_size, struct d3dx_image *image,
