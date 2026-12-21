@@ -1367,3 +1367,47 @@ HRESULT WINAPI D3DX10LoadTextureFromTexture(ID3D10Resource *src_texture, D3DX10_
 
     return hr;
 }
+
+HRESULT WINAPI D3DX10FilterTexture(ID3D10Resource *texture, UINT src_level, UINT filter)
+{
+    D3DX10_TEXTURE_LOAD_INFO load_info = { 0 };
+    struct d3dx_texture_info info;
+    unsigned int level;
+    HRESULT hr;
+
+    TRACE("texture %p, src_level %u, filter %#x.\n", texture, src_level, filter);
+
+    if (!texture)
+        return D3DERR_INVALIDCALL;
+
+    if (FAILED(hr = d3dx_texture_info_from_d3d10_resource(texture, &info)))
+        return hr;
+
+    if (src_level == D3DX10_DEFAULT)
+        src_level = 0;
+    if (src_level >= info.levels)
+        return D3DERR_INVALIDCALL;
+
+    if (!filter || filter == D3DX10_DEFAULT)
+        filter = D3DX10_FILTER_BOX;
+    if (FAILED(d3dx_validate_filter(filter)))
+        return D3DERR_INVALIDCALL;
+
+    /* Generate each level from the one above it. */
+    load_info.NumMips = 1;
+    load_info.NumElements = D3DX10_DEFAULT;
+    load_info.Filter = filter;
+    load_info.MipFilter = filter;
+    for (level = src_level + 1; level < info.levels; ++level)
+    {
+        load_info.SrcFirstMip = level - 1;
+        load_info.DstFirstMip = level;
+        if (FAILED(hr = D3DX10LoadTextureFromTexture(texture, &load_info, texture)))
+        {
+            WARN("Failed to generate level %u, hr %#lx.\n", level, hr);
+            return hr;
+        }
+    }
+
+    return S_OK;
+}
