@@ -2119,6 +2119,16 @@ static HWND set_focus_window( HWND hwnd )
 /*******************************************************************
  *		set_active_window
  */
+/* Send an activation message. Like Windows, don't make the caller wait for another
+ * thread: it may not be processing messages. 3DMark Vantage attaches its GUI thread's
+ * input to its test thread and activates the test window there while the GUI thread
+ * only waits for the test, so a blocking WM_NCACTIVATE to the GUI window hangs both. */
+static void send_activation_message( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
+{
+    if (is_current_thread_window( hwnd )) send_message( hwnd, msg, wparam, lparam );
+    else send_notify_message( hwnd, msg, wparam, lparam, FALSE );
+}
+
 BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new_active_thread_id )
 {
     HWND previous = get_active_window();
@@ -2142,8 +2152,8 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
 
     if (is_window( previous ))
     {
-        send_message( previous, WM_NCACTIVATE, FALSE, (LPARAM)hwnd );
-        send_message( previous, WM_ACTIVATE,
+        send_activation_message( previous, WM_NCACTIVATE, FALSE, (LPARAM)hwnd );
+        send_activation_message( previous, WM_ACTIVATE,
                       MAKEWPARAM( WA_INACTIVE, is_iconic(previous) ? 0x20 : 0 ), (LPARAM)hwnd );
     }
 
@@ -2184,7 +2194,7 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
                 for (phwnd = list; *phwnd; phwnd++)
                 {
                     if (get_window_thread( *phwnd, NULL ) == old_thread)
-                        send_message( *phwnd, WM_ACTIVATEAPP, 0, new_active_thread_id );
+                        send_activation_message( *phwnd, WM_ACTIVATEAPP, 0, new_active_thread_id );
                 }
             }
             if (new_thread)
@@ -2192,7 +2202,7 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
                 for (phwnd = list; *phwnd; phwnd++)
                 {
                     if (get_window_thread( *phwnd, NULL ) == new_thread)
-                        send_message( *phwnd, WM_ACTIVATEAPP, 1, old_thread );
+                        send_activation_message( *phwnd, WM_ACTIVATEAPP, 1, old_thread );
                 }
             }
             free( list );
@@ -2201,8 +2211,8 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
 
     if (is_window(hwnd))
     {
-        send_message( hwnd, WM_NCACTIVATE, hwnd == NtUserGetForegroundWindow(), (LPARAM)previous );
-        send_message( hwnd, WM_ACTIVATE,
+        send_activation_message( hwnd, WM_NCACTIVATE, hwnd == NtUserGetForegroundWindow(), (LPARAM)previous );
+        send_activation_message( hwnd, WM_ACTIVATE,
                       MAKEWPARAM( mouse ? WA_CLICKACTIVE : WA_ACTIVE, is_iconic(hwnd) ? 0x20 : 0 ),
                       (LPARAM)previous );
         if (NtUserGetAncestor( hwnd, GA_PARENT ) == get_desktop_window())
