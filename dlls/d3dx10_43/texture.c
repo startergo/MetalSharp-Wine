@@ -329,7 +329,8 @@ static HRESULT d3dx10_image_info_from_d3dx_image(D3DX10_IMAGE_INFO *info, struct
     switch (image->image_file_format)
     {
         case D3DX_IMAGE_FILE_FORMAT_DDS_DXT10:
-            format = dxgi_format_from_d3dx_pixel_format_id(image->format);
+            /* Keep the file's own format, so sRGB variants stay sRGB. */
+            format = image->dxgi_format ? image->dxgi_format : dxgi_format_from_d3dx_pixel_format_id(image->format);
             break;
 
         case D3DX_IMAGE_FILE_FORMAT_DDS:
