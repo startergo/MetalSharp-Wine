@@ -219,7 +219,12 @@ void macdrv_dispose_opengl_context(WineOpenGLContext *context)
 @autoreleasepool
 {
     [context removeFromViews:YES];
-    [context release];
+    /* Drop the last reference on the main thread, after any requests already queued
+       for it (e.g. -removeGLContext: from removeFromViews), so that AppKit's main
+       thread never messages a context that another thread has already freed. */
+    OnMainThreadAsync(^{
+        [context release];
+    });
 }
 }
 
