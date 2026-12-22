@@ -697,6 +697,10 @@ struct wined3d_context_gl
 
     GLuint blit_vbo;
 
+    /* Framebuffer with a 1x1 colour attachment, for stream output draws
+     * without attachments when ARB_framebuffer_no_attachments is missing. */
+    GLuint dummy_fbo, dummy_rb;
+
     /* Uniform buffer for packed ld-only resources. */
     GLuint ld_buffer;
     struct wined3d_ld_buffer_entry
