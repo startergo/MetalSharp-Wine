@@ -3145,10 +3145,25 @@ static void wined3d_adapter_init_limits(struct wined3d_gl_info *gl_info)
         TRACE("Max uniform buffer bindings: %d.\n", gl_max);
 
         /* One more binding, after the ranges of all shader stages, for
-         * packed ld-only resources. */
+         * packed ld-only resources. Some implementations (e.g. Apple's on
+         * Radeon HD 5000 GPUs: 14 blocks for each of 5 stages, 70 bindings)
+         * have no binding to spare. Without ARB_compute_shader the GLSL
+         * backend doesn't reach shader model 5, so Direct3D domain shaders
+         * are never used, and the last domain shader slot can be taken. */
         gl_info->limits.ld_buffer_binding = 0;
         for (i = 0; i < WINED3D_SHADER_TYPE_COUNT; ++i)
             gl_info->limits.ld_buffer_binding += gl_info->limits.uniform_blocks[i];
+        if (gl_info->limits.ld_buffer_binding >= gl_max && !gl_info->supported[ARB_COMPUTE_SHADER]
+                && gl_info->limits.uniform_blocks[WINED3D_SHADER_TYPE_DOMAIN])
+        {
+            unsigned int count = min(gl_info->limits.uniform_blocks[WINED3D_SHADER_TYPE_DOMAIN],
+                    gl_info->limits.ld_buffer_binding - gl_max + 1);
+
+            gl_info->limits.uniform_blocks[WINED3D_SHADER_TYPE_DOMAIN] -= count;
+            gl_info->limits.ld_buffer_binding -= count;
+            TRACE("Took %u domain shader uniform blocks, ld buffer binding %u.\n",
+                    count, gl_info->limits.ld_buffer_binding);
+        }
         if (gl_info->limits.ld_buffer_binding < gl_max)
         {
             gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &gl_max);
