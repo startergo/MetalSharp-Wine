@@ -92,6 +92,19 @@ static const struct gdi_obj_funcs dib_funcs =
 };
 
 /***********************************************************************
+ *  Offset of the color table in a user BITMAPINFO.
+ *
+ * Some applications (3DMark Vantage) set biSize to the size of the whole buffer, header plus
+ * 256 colors. Treat a header larger than any known one as a BITMAPINFOHEADER, so we don't
+ * read or write the color table past the end of the caller's buffer.
+ */
+static UINT get_color_table_offset( const BITMAPINFOHEADER *header )
+{
+    if (header->biSize > sizeof(BITMAPV5HEADER)) return sizeof(BITMAPINFOHEADER);
+    return header->biSize;
+}
+
+/***********************************************************************
  *           bitmap_info_size
  *
  * Return the size of the bitmap info structure including color table.
@@ -112,7 +125,8 @@ static int bitmap_info_size( const BITMAPINFO *info, WORD coloruse )
         if (info->bmiHeader.biClrUsed) colors = min( info->bmiHeader.biClrUsed, 256 );
         else colors = info->bmiHeader.biBitCount > 8 ? 0 : 1 << info->bmiHeader.biBitCount;
         if (info->bmiHeader.biCompression == BI_BITFIELDS) masks = 3;
-        size = max( info->bmiHeader.biSize, sizeof(BITMAPINFOHEADER) + masks * sizeof(DWORD) );
+        size = max( get_color_table_offset( &info->bmiHeader ),
+                    sizeof(BITMAPINFOHEADER) + masks * sizeof(DWORD) );
         return size + colors * ((coloruse == DIB_RGB_COLORS) ? sizeof(RGBQUAD) : sizeof(WORD));
     }
 }
@@ -210,7 +224,7 @@ static BOOL bitmapinfo_from_user_bitmapinfo( BITMAPINFO *dst, const BITMAPINFO *
     if (coloruse == DIB_PAL_INDICES && (dst->bmiHeader.biBitCount != 1 ||
                 dst->bmiHeader.biCompression != BI_RGB)) return FALSE;
 
-    src_colors = (char *)info + info->bmiHeader.biSize;
+    src_colors = (char *)info + get_color_table_offset( &info->bmiHeader );
 
     if (dst->bmiHeader.biCompression == BI_BITFIELDS)
     {
@@ -1051,7 +1065,7 @@ static void copy_color_info(BITMAPINFO *dst, const BITMAPINFO *src, UINT colorus
             memcpy( dst->bmiColors, src->bmiColors, 3 * sizeof(DWORD) );
         else if (src->bmiHeader.biClrUsed)
         {
-            void *colorptr = (char *)dst + dst->bmiHeader.biSize;
+            void *colorptr = (char *)dst + get_color_table_offset( &dst->bmiHeader );
             unsigned int size;
 
             if (coloruse == DIB_PAL_COLORS)
