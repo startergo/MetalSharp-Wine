@@ -1000,6 +1000,67 @@ static HRESULT shader_scan_output_signature(struct wined3d_shader *shader)
 }
 
 /* Note that this does not count the loop register as an address register. */
+/* Some GL implementations (e.g. Apple's on Radeon HD 5000 and 6000 series
+ * GPUs) only have 16 texture image units per stage. Direct3D 10 shaders may
+ * use more. Resources that are only read with "ld" from 1D textures are
+ * usually small lookup tables. If the shader would not fit otherwise, the
+ * GL backend can read those from a uniform buffer instead. Such resources
+ * are moved to the end of the sampler map, and "packed_ld_count" says how
+ * many entries at its end don't get a texture unit. */
+static void shader_pack_ld_resources(struct wined3d_shader *shader, const uint32_t *non_ld_resources)
+{
+    unsigned int limit = shader->device->adapter->d3d_info.limits.ld_pack_ps_samplers;
+    struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
+    struct wined3d_shader_sampler_map *map = &reg_maps->sampler_map;
+    struct wined3d_shader_sampler_map_entry entry;
+    unsigned int i, j, resource_idx, count;
+
+    if (!limit || reg_maps->shader_version.type != WINED3D_SHADER_TYPE_PIXEL
+            || reg_maps->shader_version.major < 4 || map->count <= limit)
+        return;
+
+    count = map->count;
+    for (i = count; i-- > 0 && count > limit && reg_maps->packed_ld_count < WINED3D_MAX_PACKED_LD_RESOURCES;)
+    {
+        resource_idx = map->entries[i].resource_idx;
+        if (map->entries[i].sampler_idx != WINED3D_SAMPLER_DEFAULT
+                || resource_idx >= MAX_SHADER_RESOURCE_VIEWS
+                || reg_maps->resource_info[resource_idx].type != WINED3D_SHADER_RESOURCE_TEXTURE_1D
+                || wined3d_bitmap_is_set(non_ld_resources, resource_idx))
+            continue;
+
+        /* The resource must not also be sampled. */
+        for (j = 0; j < map->count; ++j)
+        {
+            if (j != i && map->entries[j].resource_idx == resource_idx)
+                break;
+        }
+        if (j != map->count)
+            continue;
+
+        /* Move it to the end of the sampler map. */
+        entry = map->entries[i];
+        memmove(&map->entries[i], &map->entries[i + 1], (map->count - i - 1) * sizeof(*map->entries));
+        map->entries[map->count - 1] = entry;
+        ++reg_maps->packed_ld_count;
+        --count;
+    }
+
+    if (count > limit)
+    {
+        FIXME("Shader %p needs %u samplers after packing %u ld resources, but only %u are supported.\n",
+                shader, count, reg_maps->packed_ld_count, limit);
+    }
+    else if (reg_maps->packed_ld_count)
+    {
+        TRACE("Shader %p: reading %u ld-only resources from a uniform buffer, %u samplers left.\n",
+                shader, reg_maps->packed_ld_count, count);
+    }
+
+    for (i = 0; i < map->count; ++i)
+        map->entries[i].bind_idx = i;
+}
+
 static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD constf_size)
 {
     struct wined3d_shader_signature_element input_signature_elements[max(MAX_ATTRIBS, MAX_REG_INPUT)];
@@ -1012,6 +1073,7 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
     struct wined3d_shader_version shader_version;
     struct wined3d_shader_phase *phase = NULL;
     const DWORD *ptr, *prev_ins, *current_ins;
+    uint32_t non_ld_resources[WINED3D_BITMAP_SIZE(MAX_SHADER_RESOURCE_VIEWS)] = {0};
     void *fe_data = shader->frontend_data;
     unsigned int i;
     HRESULT hr;
@@ -1708,6 +1770,8 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
             {
                 shader_record_sample(reg_maps, ins.src[0].reg.idx[0].offset,
                         WINED3D_SAMPLER_DEFAULT, reg_maps->sampler_map.count);
+                if (ins.src[0].reg.idx[0].offset < MAX_SHADER_RESOURCE_VIEWS)
+                    wined3d_bitmap_set(non_ld_resources, ins.src[0].reg.idx[0].offset);
             }
             else if (ins.handler_idx == WINED3DSIH_LD
                     || ins.handler_idx == WINED3DSIH_LD2DMS
@@ -1716,12 +1780,16 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
             {
                 shader_record_sample(reg_maps, ins.src[1].reg.idx[0].offset,
                         WINED3D_SAMPLER_DEFAULT, reg_maps->sampler_map.count);
+                if (ins.handler_idx != WINED3DSIH_LD && ins.src[1].reg.idx[0].offset < MAX_SHADER_RESOURCE_VIEWS)
+                    wined3d_bitmap_set(non_ld_resources, ins.src[1].reg.idx[0].offset);
             }
             else if (ins.handler_idx == WINED3DSIH_LD_STRUCTURED
                     && ins.src[2].reg.type == WINED3DSPR_RESOURCE)
             {
                 shader_record_sample(reg_maps, ins.src[2].reg.idx[0].offset,
                         WINED3D_SAMPLER_DEFAULT, reg_maps->sampler_map.count);
+                if (ins.src[2].reg.idx[0].offset < MAX_SHADER_RESOURCE_VIEWS)
+                    wined3d_bitmap_set(non_ld_resources, ins.src[2].reg.idx[0].offset);
             }
 
             if (ins.predicate)
@@ -1761,6 +1829,8 @@ static HRESULT shader_get_registers_used(struct wined3d_shader *shader, DWORD co
         prev_ins = current_ins;
     }
     reg_maps->loop_depth = max_loop_depth;
+
+    shader_pack_ld_resources(shader, non_ld_resources);
 
     if (phase)
     {

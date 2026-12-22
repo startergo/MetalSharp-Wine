@@ -281,6 +281,11 @@ struct wined3d_gl_limits
     unsigned int ffp_textures;
     unsigned int texture_coords;
     unsigned int uniform_blocks[WINED3D_SHADER_TYPE_COUNT];
+    /* Uniform buffer binding and size (in vec4s) of the buffer that holds
+     * packed ld-only resources, see shader_pack_ld_resources(). A size of
+     * 0 means it isn't available. */
+    unsigned int ld_buffer_binding;
+    unsigned int ld_buffer_size;
     unsigned int samplers[WINED3D_SHADER_TYPE_COUNT];
     unsigned int graphics_samplers;
     unsigned int combined_samplers;
@@ -691,6 +696,17 @@ struct wined3d_context_gl
     unsigned int free_pipeline_statistics_query_count;
 
     GLuint blit_vbo;
+
+    /* Uniform buffer for packed ld-only resources. */
+    GLuint ld_buffer;
+    struct wined3d_ld_buffer_entry
+    {
+        const struct wined3d_shader_resource_view *view;
+        const struct wined3d_texture *texture;
+        unsigned int change_id;
+        enum wined3d_data_type data_type;
+    } ld_buffer_entries[WINED3D_MAX_PACKED_LD_RESOURCES];
+    unsigned int ld_buffer_entry_count;
 
     unsigned int tex_unit_map[WINED3D_MAX_COMBINED_SAMPLERS];
     unsigned int rev_tex_unit_map[MAX_GL_FRAGMENT_SAMPLERS + WINED3D_MAX_VERTEX_SAMPLERS];

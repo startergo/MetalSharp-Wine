@@ -214,6 +214,9 @@ struct wined3d_d3d_limits
     unsigned int texture_size;
     unsigned int sample_count;
     float pointsize_max;
+    /* If non-zero, pixel shaders that need more samplers than this read
+     * ld-only 1D textures from a uniform buffer. */
+    unsigned int ld_pack_ps_samplers;
 };
 
 struct wined3d_d3d_info
@@ -307,6 +310,7 @@ static inline enum complex_fixup get_complex_fixup(struct color_fixup_desc fixup
 #define MAX_CONSTANT_BUFFERS        15
 #define MAX_SAMPLER_OBJECTS         16
 #define MAX_SHADER_RESOURCE_VIEWS   128
+#define WINED3D_MAX_PACKED_LD_RESOURCES 8
 #define MAX_UNORDERED_ACCESS_VIEWS  8
 #define MAX_TGSM_REGISTERS          8192
 #define MAX_VERTEX_BLENDS           4
@@ -1136,6 +1140,7 @@ struct wined3d_shader_reg_maps
     struct wined3d_shader_resource_info resource_info[MAX_SHADER_RESOURCE_VIEWS];
     uint32_t resource_map[WINED3D_BITMAP_SIZE(MAX_SHADER_RESOURCE_VIEWS)];
     struct wined3d_shader_sampler_map sampler_map;
+    unsigned int packed_ld_count;                   /* WINED3D_MAX_PACKED_LD_RESOURCES */
     DWORD sampler_comparison_mode;
     BYTE bumpmat;                                   /* WINED3D_MAX_FFP_TEXTURES, 8 */
     BYTE luminanceparams;                           /* WINED3D_MAX_FFP_TEXTURES, 8 */
@@ -3410,6 +3415,7 @@ struct wined3d_texture
     unsigned int level_count;
     unsigned int download_count;
     unsigned int sysmem_count;
+    unsigned int change_id;
     unsigned int lod;
     uint32_t flags;
     DWORD update_map_binding;

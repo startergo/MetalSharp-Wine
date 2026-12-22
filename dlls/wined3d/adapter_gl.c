@@ -2870,6 +2870,8 @@ static void wined3d_adapter_init_limits(struct wined3d_gl_info *gl_info)
         gl_info->limits.uniform_blocks[i] = 0;
         gl_info->limits.samplers[i] = 0;
     }
+    gl_info->limits.ld_buffer_binding = 0;
+    gl_info->limits.ld_buffer_size = 0;
     gl_info->limits.samplers[WINED3D_SHADER_TYPE_PIXEL] = 1;
     gl_info->limits.combined_samplers = gl_info->limits.samplers[WINED3D_SHADER_TYPE_PIXEL];
     gl_info->limits.graphics_samplers = gl_info->limits.combined_samplers;
@@ -3142,6 +3144,20 @@ static void wined3d_adapter_init_limits(struct wined3d_gl_info *gl_info)
         TRACE("Max combined uniform blocks: %d.\n", gl_max);
         gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_UNIFORM_BUFFER_BINDINGS, &gl_max);
         TRACE("Max uniform buffer bindings: %d.\n", gl_max);
+
+        /* One more binding, after the ranges of all shader stages, for
+         * packed ld-only resources. */
+        gl_info->limits.ld_buffer_binding = 0;
+        for (i = 0; i < WINED3D_SHADER_TYPE_COUNT; ++i)
+            gl_info->limits.ld_buffer_binding += gl_info->limits.uniform_blocks[i];
+        if (gl_info->limits.ld_buffer_binding < gl_max)
+        {
+            gl_info->gl_ops.gl.p_glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &gl_max);
+            TRACE("Max uniform block size: %d.\n", gl_max);
+            gl_info->limits.ld_buffer_size = min(gl_max / 16, 4096);
+            if (gl_info->limits.ld_buffer_size <= WINED3D_MAX_PACKED_LD_RESOURCES)
+                gl_info->limits.ld_buffer_size = 0;
+        }
     }
     if (gl_info->supported[ARB_TEXTURE_BUFFER_RANGE])
     {
@@ -4956,6 +4972,9 @@ static void wined3d_adapter_gl_init_d3d_info(struct wined3d_adapter_gl *adapter_
             ? GL_ALIASED_POINT_SIZE_RANGE : GL_POINT_SIZE_RANGE, f);
     d3d_info->limits.pointsize_max = f[1];
     TRACE("Maximum point size support - max point size %.8e.\n", f[1]);
+
+    if (gl_info->limits.ld_buffer_size && shader_caps.ps_version >= 4)
+        d3d_info->limits.ld_pack_ps_samplers = gl_info->limits.samplers[WINED3D_SHADER_TYPE_PIXEL];
 
     d3d_info->wined3d_creation_flags = wined3d_creation_flags;
     d3d_info->emulated_flatshading = vertex_caps.emulated_flatshading;

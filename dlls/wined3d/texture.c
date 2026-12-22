@@ -165,6 +165,19 @@ void wined3d_texture_validate_location(struct wined3d_texture *texture,
     TRACE("New locations flags are %s.\n", wined3d_debug_location(sub_resource->locations));
 }
 
+static LONG wined3d_texture_change_id;
+
+/* Returns a new non-zero id. Any change to the contents of a texture goes
+ * through wined3d_texture_invalidate_location(), so code that keeps a copy
+ * of a texture's contents can compare ids to know when to update it. */
+static unsigned int wined3d_texture_next_change_id(void)
+{
+    unsigned int id;
+
+    while (!(id = InterlockedIncrement(&wined3d_texture_change_id)));
+    return id;
+}
+
 void wined3d_texture_invalidate_location(struct wined3d_texture *texture,
         unsigned int sub_resource_idx, uint32_t location)
 {
@@ -173,6 +186,8 @@ void wined3d_texture_invalidate_location(struct wined3d_texture *texture,
 
     TRACE("texture %p, sub_resource_idx %u, location %s.\n",
             texture, sub_resource_idx, wined3d_debug_location(location));
+
+    texture->change_id = wined3d_texture_next_change_id();
 
     if (location & (WINED3D_LOCATION_TEXTURE_RGB | WINED3D_LOCATION_TEXTURE_SRGB))
         wined3d_texture_set_dirty(texture);
@@ -1466,6 +1481,7 @@ HRESULT wined3d_texture_init(struct wined3d_texture *texture, const struct wined
 
     texture->layer_count = layer_count;
     texture->level_count = level_count;
+    texture->change_id = wined3d_texture_next_change_id();
     texture->lod = 0;
     texture->flags |= WINED3D_TEXTURE_DOWNLOADABLE;
     if (flags & WINED3D_TEXTURE_CREATE_GET_DC_LENIENT)
