@@ -4702,12 +4702,18 @@ static HRESULT STDMETHODCALLTYPE d3d11_device_CheckFormatSupport(ID3D11Device5 *
     if (feature_level < D3D_FEATURE_LEVEL_10_0)
         *format_support &= ~D3D11_FORMAT_SUPPORT_BUFFER;
 
+    if (*format_support & D3D11_FORMAT_SUPPORT_BUFFER)
+        *format_support |= D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
+
     if (*format_support & (D3D11_FORMAT_SUPPORT_TEXTURE1D
             | D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_TEXTURE3D))
     {
         *format_support |= D3D11_FORMAT_SUPPORT_SHADER_LOAD;
         *format_support |= D3D11_FORMAT_SUPPORT_SHADER_SAMPLE;
         *format_support |= D3D11_FORMAT_SUPPORT_TEXTURECUBE;
+        /* Any texture format can be used for staging resources. 3DMark Vantage
+         * requires this for R32G32B32A32_FLOAT. */
+        *format_support |= D3D11_FORMAT_SUPPORT_CPU_LOCKABLE;
 
         if (feature_level >= D3D_FEATURE_LEVEL_10_1)
             *format_support |= D3D11_FORMAT_SUPPORT_SHADER_GATHER;
