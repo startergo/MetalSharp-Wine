@@ -4517,6 +4517,7 @@ static void shader_glsl_cast(const struct wined3d_shader_instruction *ins,
 
 static void shader_glsl_to_int(const struct wined3d_shader_instruction *ins)
 {
+    const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
     struct wined3d_string_buffer *buffer = ins->ctx->buffer;
     struct glsl_src_param src_param;
     unsigned int mask_size;
@@ -4525,6 +4526,23 @@ static void shader_glsl_to_int(const struct wined3d_shader_instruction *ins)
     write_mask = shader_glsl_append_dst(buffer, ins);
     mask_size = shader_glsl_get_write_mask_size(write_mask);
     shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src_param);
+
+    if (!priv->gl_info->supported[EXT_SHADER_INTEGER_MIX])
+    {
+        /* Without integer mix(): zero NaNs and clamp in float, then add the
+         * difference between the largest float below 2^31 (2147483520.0) and
+         * INT_MAX for inputs that saturate. */
+        if (mask_size > 1)
+            shader_addline(buffer, "ivec%u(clamp(mix(%s, vec%u(0.0), isnan(%s)), -2147483648.0, 2147483520.0))"
+                    " + ivec%u(greaterThanEqual(%s, vec%u(2147483648.0))) * 127);\n",
+                    mask_size, src_param.param_str, mask_size, src_param.param_str,
+                    mask_size, src_param.param_str, mask_size);
+        else
+            shader_addline(buffer, "int(clamp(mix(%s, 0.0, isnan(%s)), -2147483648.0, 2147483520.0))"
+                    " + int(%s >= 2147483648.0) * 127);\n",
+                    src_param.param_str, src_param.param_str, src_param.param_str);
+        return;
+    }
 
     if (mask_size > 1)
         shader_addline(buffer, "mix(mix(ivec%u(max(%s, vec%u(-2147483648.0))), ivec%u(0x7fffffff), greaterThanEqual(%s, vec%u(2147483648.0))), ivec%u(0), isnan(%s)));\n",
@@ -4536,6 +4554,7 @@ static void shader_glsl_to_int(const struct wined3d_shader_instruction *ins)
 
 static void shader_glsl_to_uint(const struct wined3d_shader_instruction *ins)
 {
+    const struct shader_glsl_ctx_priv *priv = ins->ctx->backend_data;
     struct wined3d_string_buffer *buffer = ins->ctx->buffer;
     struct glsl_src_param src_param;
     unsigned int mask_size;
@@ -4544,6 +4563,21 @@ static void shader_glsl_to_uint(const struct wined3d_shader_instruction *ins)
     write_mask = shader_glsl_append_dst(buffer, ins);
     mask_size = shader_glsl_get_write_mask_size(write_mask);
     shader_glsl_add_src_param(ins, &ins->src[0], write_mask, &src_param);
+
+    if (!priv->gl_info->supported[EXT_SHADER_INTEGER_MIX])
+    {
+        /* Zero NaNs; 4294967040.0 is the largest float below 2^32. */
+        if (mask_size > 1)
+            shader_addline(buffer, "uvec%u(clamp(mix(%s, vec%u(0.0), isnan(%s)), vec%u(0.0), vec%u(4294967040.0)))"
+                    " + uvec%u(greaterThanEqual(%s, vec%u(4294967296.0))) * 255u);\n",
+                    mask_size, src_param.param_str, mask_size, src_param.param_str, mask_size, mask_size,
+                    mask_size, src_param.param_str, mask_size);
+        else
+            shader_addline(buffer, "uint(clamp(mix(%s, 0.0, isnan(%s)), 0.0, 4294967040.0))"
+                    " + uint(%s >= 4294967296.0) * 255u);\n",
+                    src_param.param_str, src_param.param_str, src_param.param_str);
+        return;
+    }
 
     if (mask_size > 1)
         shader_addline(buffer, "mix(uvec%u(max(%s, vec%u(0.0))), uvec%u(0xffffffffu), greaterThanEqual(%s, vec%u(4294967296.0))));\n",
@@ -11332,8 +11366,7 @@ static unsigned int shader_glsl_get_shader_model(const struct wined3d_gl_info *g
 {
     BOOL shader_model_4 = gl_info->glsl_version >= MAKEDWORD_VERSION(1, 50)
             && gl_info->supported[ARB_SHADER_BIT_ENCODING]
-            && gl_info->supported[ARB_TEXTURE_SWIZZLE]
-            && gl_info->supported[EXT_SHADER_INTEGER_MIX];
+            && gl_info->supported[ARB_TEXTURE_SWIZZLE];
 
     if (shader_model_4
             && gl_info->supported[ARB_COMPUTE_SHADER]
