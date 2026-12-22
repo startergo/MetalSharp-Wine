@@ -7615,6 +7615,8 @@ static void shader_glsl_generate_stream_output_setup(struct wined3d_string_buffe
 
     shader_addline(buffer, "void setup_gs_output(in vec4 outputs[%u])\n{\n",
             shader->limits->packed_output);
+    /* Nothing is rasterized, but shader_glsl_emit() still adjusts gl_Position. */
+    shader_addline(buffer, "gl_Position = vec4(0.0);\n");
     for (i = 0; i < so_desc->element_count; ++i)
     {
         const struct wined3d_stream_output_element *e = &so_desc->elements[i];
@@ -7688,6 +7690,24 @@ static void shader_glsl_generate_partial_stream_output_setup(struct wined3d_stri
     }
 }
 
+/* shader_glsl_emit() adjusts gl_Position for every vertex. A geometry shader used
+ * only for stream output may have no position, and reading an output that was
+ * never written crashes the shader compiler of the macOS 10.9 AMD driver. */
+static BOOL shader_signature_has_position(const struct wined3d_shader_signature *signature)
+{
+    unsigned int i;
+
+    for (i = 0; i < signature->element_count; ++i)
+    {
+        const struct wined3d_shader_signature_element *e = &signature->elements[i];
+
+        if (e->sysval_semantic == WINED3D_SV_POSITION && !e->semantic_idx && !e->stream_idx)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 static void shader_glsl_generate_sm4_output_setup(struct shader_glsl_priv *priv,
         const struct wined3d_shader *shader, unsigned int input_count,
         const struct wined3d_gl_info *gl_info, BOOL rasterizer_setup, const uint32_t *interpolation_mode)
@@ -7709,6 +7729,10 @@ static void shader_glsl_generate_sm4_output_setup(struct shader_glsl_priv *priv,
 
     shader_addline(buffer, "void setup_%s_output(in vec4 outputs[%u])\n{\n",
             prefix, shader->limits->packed_output);
+
+    if (shader->reg_maps.shader_version.type == WINED3D_SHADER_TYPE_GEOMETRY
+            && !shader_signature_has_position(&shader->output_signature))
+        shader_addline(buffer, "gl_Position = vec4(0.0);\n");
 
     if (rasterizer_setup)
         shader_glsl_setup_sm3_rasterizer_input(priv, gl_info, NULL, NULL,
