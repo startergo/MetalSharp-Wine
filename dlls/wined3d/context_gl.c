@@ -1373,6 +1373,8 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
 
         if (context_gl->blit_vbo)
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->blit_vbo));
+        if (context_gl->ld_buffer)
+            GL_EXTCALL(glDeleteBuffers(1, &context_gl->ld_buffer));
 
         for (i = 0; i < context_gl->free_pipeline_statistics_query_count; ++i)
         {
@@ -3695,6 +3697,132 @@ void context_state_drawbuf(struct wined3d_context *context, const struct wined3d
     }
 }
 
+/* Copy the levels of each packed ld-only resource of "shader" into the
+ * context's ld buffer, see shader_pack_ld_resources(). The copy
+ * stays on the GPU and is only redone when a texture's contents or the bound
+ * views change. "unit" is a texture unit the caller rebinds afterwards. */
+static void wined3d_context_gl_update_ld_buffer(struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state, const struct wined3d_shader *shader, unsigned int unit)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = &shader->reg_maps;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_ld_buffer_entry entries[WINED3D_MAX_PACKED_LD_RESOURCES];
+    unsigned int i, l, first, size, offset, total, level, level_count, resource_idx;
+    uint32_t header[WINED3D_MAX_PACKED_LD_RESOURCES][4];
+    struct wined3d_shader_resource_view_gl *view_gl;
+    enum wined3d_shader_type shader_type;
+    struct wined3d_shader_resource_view *view;
+    struct wined3d_texture_gl *texture_gl;
+    GLenum format, type, target;
+
+    shader_type = reg_maps->shader_version.type;
+    first = reg_maps->sampler_map.count - reg_maps->packed_ld_count;
+    size = gl_info->limits.ld_buffer_size;
+
+    memset(entries, 0, sizeof(entries));
+    for (i = 0; i < reg_maps->packed_ld_count; ++i)
+    {
+        resource_idx = reg_maps->sampler_map.entries[first + i].resource_idx;
+        entries[i].data_type = reg_maps->resource_info[resource_idx].data_type;
+        if (!(view = state->shader_resource_view[shader_type][resource_idx])
+                || view->resource->type == WINED3D_RTYPE_BUFFER)
+            continue;
+        entries[i].view = view;
+        entries[i].texture = texture_from_resource(view->resource);
+        entries[i].change_id = entries[i].texture->change_id;
+    }
+
+    if (context_gl->ld_buffer && context_gl->ld_buffer_entry_count == reg_maps->packed_ld_count
+            && !memcmp(entries, context_gl->ld_buffer_entries, reg_maps->packed_ld_count * sizeof(*entries)))
+        return;
+
+    if (!context_gl->ld_buffer)
+    {
+        GL_EXTCALL(glGenBuffers(1, &context_gl->ld_buffer));
+        GL_EXTCALL(glBindBuffer(GL_UNIFORM_BUFFER, context_gl->ld_buffer));
+        GL_EXTCALL(glBufferData(GL_UNIFORM_BUFFER, size * 4 * sizeof(uint32_t), NULL, GL_DYNAMIC_COPY));
+        GL_EXTCALL(glBindBufferBase(GL_UNIFORM_BUFFER, gl_info->limits.ld_buffer_binding, context_gl->ld_buffer));
+        checkGLcall("create ld buffer");
+    }
+
+    memset(header, 0, sizeof(header));
+    wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, context_gl->ld_buffer);
+    wined3d_context_gl_active_texture(context_gl, gl_info, unit);
+    offset = WINED3D_MAX_PACKED_LD_RESOURCES;
+    for (i = 0; i < reg_maps->packed_ld_count; ++i)
+    {
+        if (!(view = (struct wined3d_shader_resource_view *)entries[i].view))
+            continue;
+        view_gl = wined3d_shader_resource_view_gl(view);
+        texture_gl = wined3d_texture_gl(texture_from_resource(view->resource));
+
+        level_count = view->desc.u.texture.level_count;
+        for (l = 0, total = 0; l < level_count; ++l)
+            total += wined3d_texture_get_level_width(&texture_gl->t, view->desc.u.texture.level_idx + l);
+        if (total > size - offset)
+        {
+            /* Leave the header zero, so that reads return 0. */
+            FIXME("Not enough room for %u texels of resource %u, %u used of %u.\n",
+                    total, reg_maps->sampler_map.entries[first + i].resource_idx, offset, size);
+            continue;
+        }
+
+        if (view_gl->gl_view.name)
+        {
+            target = view_gl->gl_view.target;
+            level = 0;
+            wined3d_context_gl_bind_texture(context_gl, target, view_gl->gl_view.name);
+        }
+        else
+        {
+            target = texture_gl->target;
+            level = view->desc.u.texture.level_idx;
+            wined3d_texture_gl_bind(texture_gl, context_gl, TRUE);
+        }
+
+        if (target != GL_TEXTURE_1D)
+        {
+            FIXME("Unhandled target %#x.\n", target);
+            continue;
+        }
+
+        switch (entries[i].data_type)
+        {
+            case WINED3D_DATA_INT:
+                format = GL_RGBA_INTEGER;
+                type = GL_INT;
+                break;
+            case WINED3D_DATA_UINT:
+                format = GL_RGBA_INTEGER;
+                type = GL_UNSIGNED_INT;
+                break;
+            default:
+                format = GL_RGBA;
+                type = GL_FLOAT;
+                break;
+        }
+
+        header[i][0] = offset;
+        header[i][1] = wined3d_texture_get_level_width(&texture_gl->t, view->desc.u.texture.level_idx);
+        header[i][2] = level_count;
+        for (l = 0; l < level_count; ++l)
+        {
+            gl_info->gl_ops.gl.p_glGetTexImage(target, level + l, format, type,
+                    (void *)(ULONG_PTR)(offset * 4 * sizeof(uint32_t)));
+            offset += wined3d_texture_get_level_width(&texture_gl->t, view->desc.u.texture.level_idx + l);
+        }
+        checkGLcall("glGetTexImage");
+    }
+    wined3d_context_gl_bind_bo(context_gl, GL_PIXEL_PACK_BUFFER, 0);
+
+    GL_EXTCALL(glBindBuffer(GL_UNIFORM_BUFFER, context_gl->ld_buffer));
+    GL_EXTCALL(glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(header), header));
+    checkGLcall("update ld buffer");
+
+    memcpy(context_gl->ld_buffer_entries, entries, reg_maps->packed_ld_count * sizeof(*entries));
+    context_gl->ld_buffer_entry_count = reg_maps->packed_ld_count;
+}
+
 static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state, enum wined3d_shader_type shader_type)
 {
@@ -3743,7 +3871,10 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
     tex_unit_map = wined3d_context_gl_get_tex_unit_mapping(context_gl,
             &shader->reg_maps.shader_version, &base, &count);
 
-    shader_sampler_count = shader->reg_maps.sampler_map.count;
+    if (shader->reg_maps.packed_ld_count)
+        wined3d_context_gl_update_ld_buffer(context_gl, state, shader, base);
+
+    shader_sampler_count = shader->reg_maps.sampler_map.count - shader->reg_maps.packed_ld_count;
     if (shader_sampler_count > count)
         FIXME("Shader %p needs %u samplers, but only %u are supported.\n",
                 shader, shader_sampler_count, count);

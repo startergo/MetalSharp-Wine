@@ -863,6 +863,13 @@ static void shader_glsl_init_uniform_block_bindings(const struct wined3d_gl_info
         block_idx = GL_EXTCALL(glGetUniformBlockIndex(program_id, name->buffer));
         GL_EXTCALL(glUniformBlockBinding(program_id, block_idx, base + i));
     }
+    if (reg_maps->packed_ld_count)
+    {
+        string_buffer_sprintf(name, "block_%s_ldbuf", prefix);
+        block_idx = GL_EXTCALL(glGetUniformBlockIndex(program_id, name->buffer));
+        if (block_idx != GL_INVALID_INDEX)
+            GL_EXTCALL(glUniformBlockBinding(program_id, block_idx, gl_info->limits.ld_buffer_binding));
+    }
     checkGLcall("glUniformBlockBinding");
     string_buffer_release(&priv->string_buffers, name);
 }
@@ -2513,8 +2520,28 @@ static void shader_generate_glsl_declarations(const struct wined3d_context_gl *c
         }
     }
 
+    /* Declare the uniform buffer that holds packed ld-only resources. The
+     * first WINED3D_MAX_PACKED_LD_RESOURCES elements give the offset, the
+     * width of the first level and the level count of each resource. The
+     * texels of all the levels follow. */
+    if (reg_maps->packed_ld_count)
+    {
+        shader_addline(buffer, "layout(std140");
+        if (shader_glsl_use_layout_binding_qualifier(gl_info))
+            shader_addline(buffer, ", binding = %u", gl_info->limits.ld_buffer_binding);
+        shader_addline(buffer, ") uniform block_%s_ldbuf { uvec4 %s_ldbuf[%u]; };\n",
+                prefix, prefix, gl_info->limits.ld_buffer_size);
+        shader_addline(buffer, "uvec4 %s_ldbuf_fetch(int r, int x, int l)\n{\n", prefix);
+        shader_addline(buffer, "    uvec4 h = %s_ldbuf[r];\n", prefix);
+        shader_addline(buffer, "    uint o = h.x, w = h.y;\n");
+        shader_addline(buffer, "    if (l < 0 || uint(l) >= h.z) return uvec4(0u);\n");
+        shader_addline(buffer, "    for (int i = 0; i < l; ++i) { o += w; w = max(w >> 1u, 1u); }\n");
+        shader_addline(buffer, "    return x >= 0 && uint(x) < w ? %s_ldbuf[int(o) + x] : uvec4(0u);\n}\n",
+                prefix);
+    }
+
     /* Declare texture samplers */
-    for (i = 0; i < reg_maps->sampler_map.count; ++i)
+    for (i = 0; i < reg_maps->sampler_map.count - reg_maps->packed_ld_count; ++i)
     {
         struct wined3d_shader_sampler_map_entry *entry;
         const char *sampler_type_prefix, *sampler_type;
@@ -6246,6 +6273,37 @@ static void shader_glsl_interpolate(const struct wined3d_shader_instruction *ins
             input->reg.idx[0].offset, sample_param.param_str, dst_swizzle);
 }
 
+/* Read texel "coord" of level "lod" of the packed ld-only resource
+ * "packed_idx", see shader_pack_ld_resources(). */
+static void shader_glsl_ld_packed(const struct wined3d_shader_instruction *ins, unsigned int packed_idx,
+        const struct glsl_sample_function *sample_function, const char *coord, const char *lod)
+{
+    const char *prefix = shader_glsl_get_prefix(ins->ctx->reg_maps->shader_version.type);
+    struct wined3d_string_buffer *buffer = ins->ctx->buffer;
+    const char *conversion;
+    char dst_swizzle[6];
+
+    switch (sample_function->data_type)
+    {
+        case WINED3D_DATA_INT:
+            conversion = "ivec4";
+            break;
+        case WINED3D_DATA_UINT:
+            conversion = "";
+            break;
+        default:
+            conversion = "uintBitsToFloat";
+            break;
+    }
+
+    shader_glsl_swizzle_to_str(ins->src[1].swizzle, FALSE, ins->dst[0].write_mask, dst_swizzle);
+    shader_glsl_append_dst_ext(buffer, ins, &ins->dst[0], 0, sample_function->data_type);
+    shader_addline(buffer, "%s(%s_ldbuf_fetch(%u, int(%s)", conversion, prefix, packed_idx, coord);
+    if (wined3d_shader_instruction_has_texel_offset(ins))
+        shader_addline(buffer, " + %d", ins->texel_offset.u);
+    shader_addline(buffer, ", int(%s)))%s);\n", lod, dst_swizzle);
+}
+
 static void shader_glsl_ld(const struct wined3d_shader_instruction *ins)
 {
     struct glsl_src_param coord_param, lod_param, sample_param, offset_param;
@@ -6280,6 +6338,14 @@ static void shader_glsl_ld(const struct wined3d_shader_instruction *ins)
     shader_glsl_add_src_param(ins, &ins->src[0], sample_function.coord_mask, &coord_param);
     shader_glsl_add_src_param(ins, &ins->src[0], WINED3DSP_WRITEMASK_3, &lod_param);
     sampler_bind_idx = shader_glsl_find_sampler(&reg_maps->sampler_map, resource_idx, sampler_idx);
+
+    if (sampler_bind_idx != ~0u && sampler_bind_idx >= reg_maps->sampler_map.count - reg_maps->packed_ld_count)
+    {
+        shader_glsl_ld_packed(ins, sampler_bind_idx - (reg_maps->sampler_map.count - reg_maps->packed_ld_count),
+                &sample_function, coord_param.param_str, lod_param.param_str);
+        shader_glsl_release_sample_function(ins->ctx, &sample_function);
+        return;
+    }
 
     if (just_add_offset)
     {
