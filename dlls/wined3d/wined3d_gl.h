@@ -537,6 +537,7 @@ struct wined3d_so_statistics_query
     struct wined3d_context_gl *context_gl;
     unsigned int stream_idx;
     struct wined3d_query_data_so_statistics statistics;
+    BOOL overflow;
     BOOL started;
 };
 

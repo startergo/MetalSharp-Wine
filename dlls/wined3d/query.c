@@ -765,6 +765,7 @@ static BOOL wined3d_so_statistics_query_ops_poll(struct wined3d_query *query, ui
     {
         FIXME("%p Wrong thread, returning 0 primitives.\n", query);
         memset(&pq->statistics, 0, sizeof(pq->statistics));
+        pq->overflow = FALSE;
         return TRUE;
     }
     gl_info = context_gl->gl_info;
@@ -779,6 +780,7 @@ static BOOL wined3d_so_statistics_query_ops_poll(struct wined3d_query *query, ui
     {
         pq->statistics.primitives_written = get_query_result64(pq->u.query.written, gl_info);
         pq->statistics.primitives_generated = get_query_result64(pq->u.query.generated, gl_info);
+        pq->overflow = pq->statistics.primitives_generated > pq->statistics.primitives_written;
         TRACE("Returning %s, %s primitives.\n",
                 wine_dbgstr_longlong(pq->statistics.primitives_written),
                 wine_dbgstr_longlong(pq->statistics.primitives_generated));
@@ -1227,12 +1229,31 @@ static HRESULT wined3d_so_statistics_query_create(struct wined3d_device *device,
 {
     const struct wined3d_gl_info *gl_info = &wined3d_adapter_gl(device->adapter)->gl_info;
     struct wined3d_so_statistics_query *object;
+    BOOL overflow = FALSE;
     unsigned int stream_idx;
 
     if (WINED3D_QUERY_TYPE_SO_STATISTICS_STREAM0 <= type && type <= WINED3D_QUERY_TYPE_SO_STATISTICS_STREAM3)
         stream_idx = type - WINED3D_QUERY_TYPE_SO_STATISTICS_STREAM0;
     else if (type == WINED3D_QUERY_TYPE_SO_STATISTICS)
         stream_idx = 0;
+    else if (WINED3D_QUERY_TYPE_SO_OVERFLOW_STREAM0 <= type && type <= WINED3D_QUERY_TYPE_SO_OVERFLOW_STREAM3)
+    {
+        stream_idx = type - WINED3D_QUERY_TYPE_SO_OVERFLOW_STREAM0;
+        overflow = TRUE;
+    }
+    else if (type == WINED3D_QUERY_TYPE_SO_OVERFLOW)
+    {
+        /* Below feature level 11 there is a single stream output stream, so
+         * stream 0 is the whole stage. Checking all four streams isn't
+         * implemented; don't return a wrong answer for them. */
+        if (device->cs->c.state->feature_level >= WINED3D_FEATURE_LEVEL_11)
+        {
+            FIXME("Overflow queries over all streams are not implemented.\n");
+            return WINED3DERR_NOTAVAILABLE;
+        }
+        stream_idx = 0;
+        overflow = TRUE;
+    }
     else
         return WINED3DERR_NOTAVAILABLE;
 
@@ -1253,8 +1274,14 @@ static HRESULT wined3d_so_statistics_query_create(struct wined3d_device *device,
     if (!(object = calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
-    wined3d_query_init(&object->query, device, type, &object->statistics,
-            sizeof(object->statistics), &so_statistics_query_ops, parent, parent_ops);
+    /* An overflow predicate is an SO statistics query that reports whether
+     * more primitives were generated than written. */
+    if (overflow)
+        wined3d_query_init(&object->query, device, type, &object->overflow,
+                sizeof(object->overflow), &so_statistics_query_ops, parent, parent_ops);
+    else
+        wined3d_query_init(&object->query, device, type, &object->statistics,
+                sizeof(object->statistics), &so_statistics_query_ops, parent, parent_ops);
     object->stream_idx = stream_idx;
 
     TRACE("Created query %p.\n", object);
@@ -1332,6 +1359,11 @@ HRESULT wined3d_query_gl_create(struct wined3d_device *device, enum wined3d_quer
         case WINED3D_QUERY_TYPE_SO_STATISTICS_STREAM1:
         case WINED3D_QUERY_TYPE_SO_STATISTICS_STREAM2:
         case WINED3D_QUERY_TYPE_SO_STATISTICS_STREAM3:
+        case WINED3D_QUERY_TYPE_SO_OVERFLOW:
+        case WINED3D_QUERY_TYPE_SO_OVERFLOW_STREAM0:
+        case WINED3D_QUERY_TYPE_SO_OVERFLOW_STREAM1:
+        case WINED3D_QUERY_TYPE_SO_OVERFLOW_STREAM2:
+        case WINED3D_QUERY_TYPE_SO_OVERFLOW_STREAM3:
             return wined3d_so_statistics_query_create(device, type, parent, parent_ops, query);
 
         case WINED3D_QUERY_TYPE_PIPELINE_STATISTICS:
