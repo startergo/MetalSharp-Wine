@@ -215,7 +215,14 @@ static void create_texture_view(struct wined3d_gl_view *view, GLenum view_target
     if (!gl_info->supported[ARB_TEXTURE_VIEW])
     {
         context_release(context);
-        FIXME("OpenGL implementation does not support texture views.\n");
+        FIXME("OpenGL implementation does not support texture views; resource format %s, view format %s, "
+                "resource target %#x, view target %#x, levels %u+%u of %u, layers %u+%u of %u.\n",
+                debug_d3dformat(texture_gl->t.resource.format->id), debug_d3dformat(view_format->id),
+                texture_gl->target, view_target, desc->u.texture.level_idx, desc->u.texture.level_count,
+                texture_gl->t.level_count, desc->u.texture.layer_idx, desc->u.texture.layer_count,
+                texture_gl->t.resource.type == WINED3D_RTYPE_TEXTURE_3D
+                ? wined3d_texture_get_level_depth(&texture_gl->t, desc->u.texture.level_idx)
+                : texture_gl->t.layer_count);
         return;
     }
 
