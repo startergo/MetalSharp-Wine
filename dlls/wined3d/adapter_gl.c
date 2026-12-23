@@ -462,6 +462,46 @@ static BOOL match_apple(const struct wined3d_gl_info *gl_info, struct wined3d_ca
 }
 
 /* Context activation is done by the caller. */
+/* On the VMqemu3d GPU emulator up to staging210, glCopyBufferSubData()
+ * leaves the destination unchanged, although the OpenGL driver advertises
+ * ARB_copy_buffer and sends the copy correctly. Copy a pattern between two
+ * buffers and read it back. */
+static void test_copy_buffer_functionality(struct wined3d_gl_info *gl_info)
+{
+    static const unsigned int pattern[] = {0x01234567, 0x89abcdef, 0xdeadbeef, 0x0badf00d};
+    unsigned int check[ARRAY_SIZE(pattern)];
+    GLuint buffers[2];
+
+    if (!gl_info->supported[ARB_COPY_BUFFER])
+        return;
+
+    while (gl_info->gl_ops.gl.p_glGetError());
+    memset(check, 0, sizeof(check));
+    GL_EXTCALL(glGenBuffers(2, buffers));
+    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, buffers[0]));
+    GL_EXTCALL(glBufferData(GL_COPY_READ_BUFFER, sizeof(pattern), pattern, GL_STATIC_DRAW));
+    GL_EXTCALL(glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[1]));
+    GL_EXTCALL(glBufferData(GL_COPY_WRITE_BUFFER, sizeof(check), check, GL_STATIC_DRAW));
+    GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, sizeof(pattern)));
+    gl_info->gl_ops.gl.p_glFinish();
+    GL_EXTCALL(glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, sizeof(check), check));
+    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, 0));
+    GL_EXTCALL(glBindBuffer(GL_COPY_WRITE_BUFFER, 0));
+    GL_EXTCALL(glDeleteBuffers(2, buffers));
+    checkGLcall("ARB_copy_buffer test");
+
+    if (memcmp(check, pattern, sizeof(check)))
+    {
+        FIXME("glCopyBufferSubData() does not work, disabling ARB_copy_buffer.\n");
+        gl_info->supported[ARB_COPY_BUFFER] = FALSE;
+    }
+    else
+    {
+        TRACE("ARB_copy_buffer works.\n");
+    }
+}
+
+/* Context activation is done by the caller. */
 static void test_pbo_functionality(struct wined3d_gl_info *gl_info)
 {
     /* Some OpenGL implementations, namely Apple's Geforce 8 driver, advertises PBOs,
@@ -1127,6 +1167,7 @@ static void fixup_extensions(struct wined3d_gl_info *gl_info, struct wined3d_cap
 
     /* Find out if PBOs work as they are supposed to. */
     test_pbo_functionality(gl_info);
+    test_copy_buffer_functionality(gl_info);
 }
 
 static unsigned int wined3d_parse_gl_version(const char *gl_version)

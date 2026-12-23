@@ -2978,44 +2978,6 @@ void wined3d_context_gl_flush_bo_address(struct wined3d_context_gl *context_gl,
     flush_bo_ranges(context_gl, data, 1, &range);
 }
 
-/* Some OpenGL implementations (seen with the Apple OpenGL driver on an
- * emulated GPU) ignore glBufferSubData() on a uniform buffer that earlier
- * draws already used, even after it is bound again. Give such a buffer new
- * storage, keeping its current contents, before updating it in place. */
-static void wined3d_context_gl_rename_uniform_bo(struct wined3d_context_gl *context_gl, struct wined3d_bo_gl *bo)
-{
-    struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
-    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
-    struct wined3d_bo_user *bo_user;
-    struct wined3d_bo_gl tmp;
-
-    if (!gl_info->supported[ARB_COPY_BUFFER])
-        return;
-
-    if (!wined3d_device_gl_create_bo(device_gl, context_gl, bo->size,
-            bo->binding, bo->usage, bo->b.coherent, bo->flags, &tmp))
-    {
-        ERR("Failed to create new buffer object.\n");
-        return;
-    }
-
-    TRACE("Renaming uniform buffer object %u to %u.\n", bo->id, tmp.id);
-
-    GL_EXTCALL(glBindBuffer(GL_COPY_READ_BUFFER, bo->id));
-    GL_EXTCALL(glBindBuffer(GL_COPY_WRITE_BUFFER, tmp.id));
-    GL_EXTCALL(glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, bo->b.buffer_offset, tmp.b.buffer_offset, bo->size));
-    checkGLcall("copy uniform buffer");
-
-    /* The new name has to be bound again by the constant buffer state. */
-    LIST_FOR_EACH_ENTRY(bo_user, &bo->b.users, struct wined3d_bo_user, entry)
-        bo_user->valid = false;
-    list_init(&bo->b.users);
-
-    wined3d_context_gl_destroy_bo(context_gl, bo);
-    *bo = tmp;
-    list_init(&bo->b.users);
-}
-
 void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
         const struct wined3d_bo_address *dst, const struct wined3d_bo_address *src,
         unsigned int range_count, const struct wined3d_range *ranges, uint32_t map_flags)
@@ -3080,10 +3042,48 @@ void wined3d_context_gl_copy_bo_address(struct wined3d_context_gl *context_gl,
         }
         else
         {
-            if (dst_bo->binding == GL_UNIFORM_BUFFER && !list_empty(&dst_bo->b.users) && !dst_bo->memory)
-                wined3d_context_gl_rename_uniform_bo(context_gl, dst_bo);
-
             wined3d_context_gl_bind_bo(context_gl, dst_bo->binding, dst_bo->id);
+
+            /* The VMqemu3d GPU emulator up to staging210 drops
+             * glBufferSubData() into a uniform buffer that a draw already
+             * used. Giving the buffer new storage with glBufferData() first,
+             * or writing through a map, works. */
+            if (dst_bo->binding == GL_UNIFORM_BUFFER && !dst_bo->memory && !dst_bo->b.buffer_offset && !dst_bo->b.map_ptr
+                    && !gl_info->supported[ARB_BUFFER_STORAGE] && !list_empty(&dst_bo->b.users))
+            {
+                if (range_count == 1 && !ranges[0].offset && !dst->addr && ranges[0].size == dst_bo->size)
+                {
+                    /* Passing the data to glBufferData() directly is much
+                     * slower there. */
+                    GL_EXTCALL(glBufferData(dst_bo->binding, dst_bo->size, NULL, dst_bo->usage));
+                    GL_EXTCALL(glBufferSubData(dst_bo->binding, 0, dst_bo->size, src->addr));
+                    checkGLcall("uniform buffer upload");
+                    wined3d_context_gl_reference_bo(context_gl, dst_bo);
+                    return;
+                }
+
+                if (gl_info->supported[ARB_MAP_BUFFER_RANGE])
+                {
+                    for (i = 0; i < range_count; ++i)
+                    {
+                        if (!(dst_ptr = GL_EXTCALL(glMapBufferRange(dst_bo->binding,
+                                (GLintptr)dst->addr + ranges[i].offset, ranges[i].size, GL_MAP_WRITE_BIT))))
+                        {
+                            ERR("Failed to map uniform buffer range.\n");
+                            break;
+                        }
+                        memcpy(dst_ptr, src->addr + ranges[i].offset, ranges[i].size);
+                        GL_EXTCALL(glUnmapBuffer(dst_bo->binding));
+                    }
+                    checkGLcall("uniform buffer upload");
+                    if (i == range_count)
+                    {
+                        wined3d_context_gl_reference_bo(context_gl, dst_bo);
+                        return;
+                    }
+                }
+            }
+
             for (i = 0; i < range_count; ++i)
                 GL_EXTCALL(glBufferSubData(dst_bo->binding,
                         dst_bo->b.buffer_offset + (GLintptr)dst->addr + ranges[i].offset,
@@ -3931,6 +3931,15 @@ static void wined3d_context_gl_update_ld_buffer(struct wined3d_context_gl *conte
         GL_EXTCALL(glBufferData(GL_UNIFORM_BUFFER, size * 4 * sizeof(uint32_t), NULL, GL_DYNAMIC_COPY));
         GL_EXTCALL(glBindBufferBase(GL_UNIFORM_BUFFER, gl_info->limits.ld_buffer_binding, context_gl->ld_buffer));
         checkGLcall("create ld buffer");
+    }
+    else
+    {
+        /* Give the buffer new storage. The VMqemu3d GPU emulator up to
+         * staging210 drops glBufferSubData() into a uniform buffer that a
+         * draw already used. */
+        GL_EXTCALL(glBindBuffer(GL_UNIFORM_BUFFER, context_gl->ld_buffer));
+        GL_EXTCALL(glBufferData(GL_UNIFORM_BUFFER, size * 4 * sizeof(uint32_t), NULL, GL_DYNAMIC_COPY));
+        checkGLcall("orphan ld buffer");
     }
 
     memset(header, 0, sizeof(header));
