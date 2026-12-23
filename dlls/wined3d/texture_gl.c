@@ -2674,6 +2674,15 @@ HRESULT wined3d_texture_gl_init(struct wined3d_texture_gl *texture_gl, struct wi
             {
                 texture_gl->target = GL_TEXTURE_CUBE_MAP_ARB;
             }
+            else if ((flags & WINED3D_TEXTURE_CREATE_CUBE) && layer_count == 6 && !desc->multisample_type
+                    && !gl_info->supported[ARB_TEXTURE_VIEW])
+            {
+                /* Without texture views a 2D array can't be sampled as a cube
+                 * map, so create the cube map directly. Views of single faces
+                 * and of all six faces still work. */
+                TRACE("Creating cube map texture for a 6 layer cube resource.\n");
+                texture_gl->target = GL_TEXTURE_CUBE_MAP_ARB;
+            }
             else if (desc->multisample_type && gl_info->supported[ARB_TEXTURE_MULTISAMPLE])
             {
                 if (layer_count > 1)
