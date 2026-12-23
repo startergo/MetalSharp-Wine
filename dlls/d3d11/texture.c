@@ -1014,6 +1014,8 @@ HRESULT d3d_texture2d_create(struct d3d_device *device, const D3D11_TEXTURE2D_DE
 
         if (desc->MiscFlags & D3D11_RESOURCE_MISC_GDI_COMPATIBLE)
             flags |= WINED3D_TEXTURE_CREATE_GET_DC;
+        if (desc->MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE)
+            flags |= WINED3D_TEXTURE_CREATE_CUBE;
 
         if (FAILED(hr = wined3d_texture_create(device->wined3d_device, &wined3d_desc,
                 desc->ArraySize, levels, flags, (struct wined3d_sub_resource_data *)data,

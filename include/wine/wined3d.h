@@ -1593,6 +1593,7 @@ enum wined3d_memory_segment_group
 #define WINED3D_TEXTURE_CREATE_GET_DC_LENIENT                   0x00000004
 #define WINED3D_TEXTURE_CREATE_GET_DC                           0x00000008
 #define WINED3D_TEXTURE_CREATE_RECORD_DIRTY_REGIONS             0x00000020
+#define WINED3D_TEXTURE_CREATE_CUBE                             0x00000040
 
 #define WINED3D_STANDARD_MULTISAMPLE_PATTERN                    0xffffffff
 

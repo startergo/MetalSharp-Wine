@@ -1013,7 +1013,9 @@ static inline GLenum wined3d_texture_gl_get_sub_resource_target(const struct win
         GL_TEXTURE_CUBE_MAP_NEGATIVE_Z_ARB,
     };
 
-    if (texture_gl->t.resource.usage & WINED3DUSAGE_LEGACY_CUBEMAP)
+    /* Direct3D 9 cube textures, and Direct3D 10+ cube textures without
+     * ARB_texture_view. */
+    if (texture_gl->target == GL_TEXTURE_CUBE_MAP_ARB)
         return cube_targets[sub_resource_idx / texture_gl->t.level_count];
     return texture_gl->target;
 }
