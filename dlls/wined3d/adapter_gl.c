@@ -4685,7 +4685,6 @@ struct wined3d_view_gl_destroy_ctx
 static void wined3d_view_gl_destroy_object(void *object)
 {
     struct wined3d_view_gl_destroy_ctx *ctx = object;
-    const struct wined3d_gl_info *gl_info;
     struct wined3d_context *context;
     struct wined3d_device *device;
     GLuint counter_id;
@@ -4698,15 +4697,14 @@ static void wined3d_view_gl_destroy_object(void *object)
     if (ctx->gl_view->name || counter_id)
     {
         context = context_acquire(device, NULL, 0);
-        gl_info = wined3d_context_gl(context)->gl_info;
         if (ctx->gl_view->name)
         {
             context_gl_resource_released(device, ctx->gl_view->name, FALSE);
-            gl_info->gl_ops.gl.p_glDeleteTextures(1, &ctx->gl_view->name);
+            wined3d_device_gl_retire_view_texture(wined3d_device_gl(device),
+                    wined3d_context_gl(context), ctx->gl_view->name);
         }
         if (counter_id)
             wined3d_context_gl_destroy_bo(wined3d_context_gl(context), ctx->counter_bo);
-        checkGLcall("delete resources");
         context_release(context);
     }
     if (ctx->bo_user && ctx->bo_user->valid)
