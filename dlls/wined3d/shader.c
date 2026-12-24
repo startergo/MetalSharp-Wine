@@ -2643,6 +2643,17 @@ static void wined3d_shader_init_object(void *object)
     device->shader_backend->shader_precompile(device->shader_priv, shader);
 }
 
+static void shader_emit_init_object(struct wined3d_device *device, void *object)
+{
+    wined3d_cs_init_object(device->cs, wined3d_shader_init_object, object);
+
+    /* Linking programs can take the CS thread long. Applications should spend
+     * that time in the shader creation, while they load. If they get far ahead
+     * of the CS thread instead, their first frames wait for all of it. */
+    if (ReadNoFence(&device->shader_creation_sync))
+        wined3d_cs_finish(device->cs, WINED3D_CS_QUEUE_DEFAULT);
+}
+
 static void wined3d_shader_destroy_object(void *object)
 {
     TRACE("object %p.\n", object);
@@ -3205,7 +3216,7 @@ HRESULT CDECL wined3d_shader_create_cs(struct wined3d_device *device, const stru
         return hr;
     }
 
-    wined3d_cs_init_object(device->cs, wined3d_shader_init_object, object);
+    shader_emit_init_object(device, object);
 
     TRACE("Created compute shader %p.\n", object);
     *shader = object;
@@ -3234,7 +3245,7 @@ HRESULT CDECL wined3d_shader_create_ds(struct wined3d_device *device, const stru
         return hr;
     }
 
-    wined3d_cs_init_object(device->cs, wined3d_shader_init_object, object);
+    shader_emit_init_object(device, object);
 
     TRACE("Created domain shader %p.\n", object);
     *shader = object;
@@ -3262,7 +3273,7 @@ HRESULT CDECL wined3d_shader_create_gs(struct wined3d_device *device, const stru
         return hr;
     }
 
-    wined3d_cs_init_object(device->cs, wined3d_shader_init_object, object);
+    shader_emit_init_object(device, object);
 
     TRACE("Created geometry shader %p.\n", object);
     *shader = object;
@@ -3291,7 +3302,7 @@ HRESULT CDECL wined3d_shader_create_hs(struct wined3d_device *device, const stru
         return hr;
     }
 
-    wined3d_cs_init_object(device->cs, wined3d_shader_init_object, object);
+    shader_emit_init_object(device, object);
 
     TRACE("Created hull shader %p.\n", object);
     *shader = object;
@@ -3318,7 +3329,7 @@ HRESULT CDECL wined3d_shader_create_ps(struct wined3d_device *device, const stru
         return hr;
     }
 
-    wined3d_cs_init_object(device->cs, wined3d_shader_init_object, object);
+    shader_emit_init_object(device, object);
 
     TRACE("Created pixel shader %p.\n", object);
     *shader = object;
@@ -3345,7 +3356,7 @@ HRESULT CDECL wined3d_shader_create_vs(struct wined3d_device *device, const stru
         return hr;
     }
 
-    wined3d_cs_init_object(device->cs, wined3d_shader_init_object, object);
+    shader_emit_init_object(device, object);
 
     TRACE("Created vertex shader %p.\n", object);
     *shader = object;
@@ -3370,7 +3381,7 @@ HRESULT wined3d_shader_create_ffp_vs(struct wined3d_device *device,
     }
     memcpy(object->byte_code, settings, sizeof(*settings));
 
-    wined3d_cs_init_object(device->cs, wined3d_shader_init_object, object);
+    shader_emit_init_object(device, object);
 
     TRACE("Created FFP vertex shader %p.\n", object);
     *shader = object;
@@ -3395,7 +3406,7 @@ HRESULT wined3d_shader_create_ffp_ps(struct wined3d_device *device,
     }
     memcpy(object->byte_code, settings, sizeof(*settings));
 
-    wined3d_cs_init_object(device->cs, wined3d_shader_init_object, object);
+    shader_emit_init_object(device, object);
 
     TRACE("Created FFP pixel shader %p.\n", object);
     *shader = object;
