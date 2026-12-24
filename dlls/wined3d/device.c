@@ -1447,6 +1447,52 @@ bool wined3d_device_gl_create_bo(struct wined3d_device_gl *device_gl, struct win
     return true;
 }
 
+/* Deleting a texture that the commands since the last flush use makes the
+ * macOS drivers submit those commands, and wait for room in their queue.
+ * Applications that create views for a single draw run into that many times
+ * per frame, so keep the textures of destroyed views until those commands
+ * have long been submitted. */
+void wined3d_device_gl_retire_view_texture(struct wined3d_device_gl *device_gl,
+        struct wined3d_context_gl *context_gl, GLuint name)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    struct wined3d_retired_texture_gl *t;
+
+    if (device_gl->retired_texture_count >= 16384
+            || !wined3d_array_reserve((void **)&device_gl->retired_textures, &device_gl->retired_textures_size,
+            device_gl->retired_texture_count + 1, sizeof(*device_gl->retired_textures)))
+    {
+        gl_info->gl_ops.gl.p_glDeleteTextures(1, &name);
+        checkGLcall("glDeleteTextures");
+        return;
+    }
+
+    t = &device_gl->retired_textures[device_gl->retired_texture_count++];
+    t->name = name;
+    t->present_id = device_gl->present_id;
+}
+
+void wined3d_device_gl_delete_retired_textures(struct wined3d_device_gl *device_gl,
+        struct wined3d_context_gl *context_gl, bool all)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    SIZE_T i;
+
+    /* The array is ordered by present_id. */
+    for (i = 0; i < device_gl->retired_texture_count; ++i)
+    {
+        if (!all && device_gl->present_id - device_gl->retired_textures[i].present_id < 3)
+            break;
+        gl_info->gl_ops.gl.p_glDeleteTextures(1, &device_gl->retired_textures[i].name);
+    }
+    if (!i)
+        return;
+    checkGLcall("glDeleteTextures");
+    device_gl->retired_texture_count -= i;
+    memmove(device_gl->retired_textures, &device_gl->retired_textures[i],
+            device_gl->retired_texture_count * sizeof(*device_gl->retired_textures));
+}
+
 void wined3d_device_gl_delete_opengl_contexts_cs(void *object)
 {
     struct wined3d_device_gl *device_gl = object;
@@ -1469,6 +1515,10 @@ void wined3d_device_gl_delete_opengl_contexts_cs(void *object)
     device->blitter->ops->blitter_destroy(device->blitter, context);
     device->shader_backend->shader_free_private(device, context);
     wined3d_device_gl_destroy_dummy_textures(device_gl, context_gl);
+    wined3d_device_gl_delete_retired_textures(device_gl, context_gl, true);
+    free(device_gl->retired_textures);
+    device_gl->retired_textures = NULL;
+    device_gl->retired_textures_size = 0;
 
     if (context_gl->c.d3d_info->fences)
     {

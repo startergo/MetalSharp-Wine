@@ -670,6 +670,9 @@ static void swapchain_gl_present(struct wined3d_swapchain *swapchain,
     if (context->d3d_info->fences)
         wined3d_context_gl_submit_command_fence(context_gl);
 
+    ++wined3d_device_gl(swapchain->device)->present_id;
+    wined3d_device_gl_delete_retired_textures(wined3d_device_gl(swapchain->device), context_gl, false);
+
     wined3d_swapchain_gl_rotate(swapchain, context);
 
     TRACE("SwapBuffers called, Starting new frame\n");

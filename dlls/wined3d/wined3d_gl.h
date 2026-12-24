@@ -901,6 +901,17 @@ struct wined3d_device_gl
     SIZE_T retired_blocks_size;
     SIZE_T retired_block_count;
 
+    /* Texture names of destroyed views, see
+     * wined3d_device_gl_retire_view_texture(). */
+    struct wined3d_retired_texture_gl
+    {
+        GLuint name;
+        unsigned int present_id;
+    } *retired_textures;
+    SIZE_T retired_textures_size;
+    SIZE_T retired_texture_count;
+    unsigned int present_id;
+
     HWND backup_wnd;
     HDC backup_dc;
 };
@@ -940,6 +951,10 @@ bool wined3d_device_gl_create_bo(struct wined3d_device_gl *device_gl,
         GLenum usage, bool coherent, GLbitfield flags, struct wined3d_bo_gl *bo);
 void wined3d_device_gl_create_primary_opengl_context_cs(void *object);
 void wined3d_device_gl_delete_opengl_contexts_cs(void *object);
+void wined3d_device_gl_delete_retired_textures(struct wined3d_device_gl *device_gl,
+        struct wined3d_context_gl *context_gl, bool all);
+void wined3d_device_gl_retire_view_texture(struct wined3d_device_gl *device_gl,
+        struct wined3d_context_gl *context_gl, GLuint name);
 HDC wined3d_device_gl_get_backup_dc(struct wined3d_device_gl *device_gl);
 GLbitfield wined3d_device_gl_get_memory_type_flags(unsigned int memory_type_idx);
 GLenum wined3d_device_gl_get_memory_type_binding(unsigned int memory_type_idx);
