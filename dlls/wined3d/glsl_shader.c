@@ -123,6 +123,39 @@ struct constant_heap
 };
 
 /* GLSL shader private data */
+/* The shaders of a program, for linking it before the first draw that uses it.
+ * A stage without a shader has a zero hash. */
+struct glsl_program_record
+{
+    uint64_t vs_hash;
+    uint64_t gs_hash;
+    uint64_t ps_hash;
+    struct vs_compile_args vs_args;
+    struct gs_compile_args gs_args;
+    struct ps_compile_args ps_args;
+    uint64_t checksum;
+};
+
+struct glsl_program_cache_header
+{
+    char magic[8];
+    uint32_t version;
+    uint32_t record_size;
+};
+
+/* Increase this if the meaning of the compile arguments changes without
+ * changing the size of the record. */
+#define GLSL_PROGRAM_CACHE_VERSION 1
+#define GLSL_PROGRAM_CACHE_MAX_RECORDS 8192
+
+struct glsl_program_cache
+{
+    bool initialised;
+    HANDLE file;
+    struct glsl_program_record *records;
+    SIZE_T record_count, records_size;
+};
+
 struct shader_glsl_priv
 {
     bool use_vkd3d;
@@ -145,6 +178,8 @@ struct shader_glsl_priv
      * shader. */
     GLuint null_fragment_shader;
     struct list null_fragment_shader_programs;
+
+    struct glsl_program_cache program_cache;
 };
 
 struct glsl_vs_program
@@ -331,7 +366,20 @@ struct glsl_shader_private
         struct glsl_cs_compiled_shader *cs;
     } gl_shaders;
     unsigned int num_gl_shaders, shader_array_size;
+
+    /* Shaders with the same byte code share their GL shaders and programs, only
+     * for shader model 4+. */
+    uint64_t hash;
+    unsigned int refcount;
+    struct list linked_programs;
 };
+
+static struct list *shader_glsl_get_linked_programs(struct wined3d_shader *shader)
+{
+    struct glsl_shader_private *shader_data = shader->backend_data;
+
+    return shader_data && shader_data->hash ? &shader_data->linked_programs : &shader->linked_programs;
+}
 
 struct glsl_ffp_vertex_shader
 {
@@ -10572,29 +10620,258 @@ static void set_glsl_compute_shader_program(const struct wined3d_context_gl *con
     ctx_data->glsl_program = entry;
 }
 
+static struct glsl_shader_prog_link *shader_glsl_create_graphics_program(const struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state, struct shader_glsl_priv *priv, const struct glsl_program_key *key,
+        struct wined3d_shader *vshader, struct wined3d_shader *hshader, struct wined3d_shader *dshader,
+        struct wined3d_shader *gshader, struct wined3d_shader *pshader, struct list *vs_list, struct list *ps_list,
+        bool dual_source);
+
+static uint64_t fnv1a(uint64_t hash, const void *data, size_t size)
+{
+    const uint8_t *p = data;
+
+    while (size--)
+        hash = (hash ^ *p++) * 0x100000001b3ull;
+    return hash;
+}
+
+static uint64_t shader_glsl_hash_shader(const struct wined3d_shader *shader)
+{
+    enum wined3d_shader_type type = shader->reg_maps.shader_version.type;
+    const struct wined3d_stream_output_desc *so_desc;
+    uint64_t hash = 0xcbf29ce484222325ull;
+    unsigned int i;
+
+    hash = fnv1a(hash, &type, sizeof(type));
+    hash = fnv1a(hash, shader->byte_code, shader->byte_code_size);
+
+    if (type == WINED3D_SHADER_TYPE_GEOMETRY && (so_desc = shader->u.gs.so_desc))
+    {
+        for (i = 0; i < so_desc->element_count; ++i)
+        {
+            const struct wined3d_stream_output_element *e = &so_desc->elements[i];
+
+            hash = fnv1a(hash, &e->stream_idx, sizeof(e->stream_idx));
+            if (e->semantic_name)
+                hash = fnv1a(hash, e->semantic_name, strlen(e->semantic_name) + 1);
+            hash = fnv1a(hash, &e->semantic_idx, sizeof(e->semantic_idx));
+            hash = fnv1a(hash, &e->component_idx, sizeof(e->component_idx));
+            hash = fnv1a(hash, &e->component_count, sizeof(e->component_count));
+            hash = fnv1a(hash, &e->output_slot, sizeof(e->output_slot));
+        }
+        hash = fnv1a(hash, so_desc->buffer_strides, sizeof(so_desc->buffer_strides));
+        hash = fnv1a(hash, &so_desc->rasterizer_stream_idx, sizeof(so_desc->rasterizer_stream_idx));
+    }
+
+    return hash ? hash : 1;
+}
+
+static uint64_t glsl_program_record_checksum(const struct glsl_program_record *record)
+{
+    return fnv1a(0xcbf29ce484222325ull, record, offsetof(struct glsl_program_record, checksum));
+}
+
+static HANDLE shader_glsl_open_program_cache_file(void)
+{
+    char app_name[MAX_PATH], path[MAX_PATH];
+    unsigned int len;
+    HANDLE file;
+
+    len = GetEnvironmentVariableA("LOCALAPPDATA", path, ARRAY_SIZE(path));
+    if (!len || !wined3d_get_app_name(app_name, ARRAY_SIZE(app_name))
+            || len + strlen("\\wined3d\\") + strlen(app_name) + strlen(".programs") >= ARRAY_SIZE(path))
+        return INVALID_HANDLE_VALUE;
+
+    strcat(path, "\\wined3d");
+    CreateDirectoryA(path, NULL);
+    strcat(path, "\\");
+    strcat(path, app_name);
+    strcat(path, ".programs");
+
+    file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        WARN("Failed to open %s, error %lu.\n", debugstr_a(path), GetLastError());
+    return file;
+}
+
+/* The programs that the application used in earlier runs. Compiling and
+ * linking a program takes a long time on some systems, and on its first use
+ * that's a visible pause in the middle of a game. Direct3D applications
+ * create their shaders while they load, but they don't tell us which ones
+ * they are going to use together, nor with which state. */
+static void shader_glsl_init_program_cache(struct glsl_program_cache *cache)
+{
+    struct glsl_program_cache_header header;
+    struct glsl_program_record record;
+    DWORD size;
+
+    if (cache->initialised)
+        return;
+    cache->initialised = true;
+
+    cache->file = INVALID_HANDLE_VALUE;
+    if (!wined3d_settings.program_cache
+            || (cache->file = shader_glsl_open_program_cache_file()) == INVALID_HANDLE_VALUE)
+        return;
+
+    if (ReadFile(cache->file, &header, sizeof(header), &size, NULL) && size == sizeof(header)
+            && !memcmp(header.magic, "WD3DPROG", sizeof(header.magic))
+            && header.version == GLSL_PROGRAM_CACHE_VERSION && header.record_size == sizeof(record))
+    {
+        while (cache->record_count < GLSL_PROGRAM_CACHE_MAX_RECORDS
+                && ReadFile(cache->file, &record, sizeof(record), &size, NULL) && size == sizeof(record)
+                && record.checksum == glsl_program_record_checksum(&record))
+        {
+            if (!wined3d_array_reserve((void **)&cache->records, &cache->records_size,
+                    cache->record_count + 1, sizeof(*cache->records)))
+                break;
+            cache->records[cache->record_count++] = record;
+        }
+        TRACE("Read %Iu programs.\n", cache->record_count);
+
+        /* Drop anything we couldn't use. */
+        SetFilePointer(cache->file, sizeof(header) + cache->record_count * sizeof(record), NULL, FILE_BEGIN);
+        SetEndOfFile(cache->file);
+        return;
+    }
+
+    memcpy(header.magic, "WD3DPROG", sizeof(header.magic));
+    header.version = GLSL_PROGRAM_CACHE_VERSION;
+    header.record_size = sizeof(record);
+    SetFilePointer(cache->file, 0, NULL, FILE_BEGIN);
+    SetEndOfFile(cache->file);
+    if (!WriteFile(cache->file, &header, sizeof(header), &size, NULL) || size != sizeof(header))
+    {
+        WARN("Failed to write the program cache header.\n");
+        CloseHandle(cache->file);
+        cache->file = INVALID_HANDLE_VALUE;
+    }
+}
+
+static void shader_glsl_cleanup_program_cache(struct glsl_program_cache *cache)
+{
+    if (cache->initialised && cache->file != INVALID_HANDLE_VALUE)
+        CloseHandle(cache->file);
+    free(cache->records);
+}
+
+static uint64_t shader_glsl_get_shader_hash(const struct wined3d_shader *shader)
+{
+    const struct glsl_shader_private *shader_data = shader->backend_data;
+
+    return shader_data ? shader_data->hash : 0;
+}
+
+/* Remember a program for the next run. */
+static void shader_glsl_record_program(struct shader_glsl_priv *priv, const struct glsl_program_key *key,
+        const struct wined3d_shader *vshader, const struct wined3d_shader *hshader,
+        const struct wined3d_shader *dshader, const struct wined3d_shader *gshader,
+        const struct wined3d_shader *pshader)
+{
+    struct glsl_program_cache *cache = &priv->program_cache;
+    const struct glsl_shader_private *shader_data;
+    struct glsl_program_record record;
+    SIZE_T i;
+    DWORD size;
+
+    if (!cache->initialised || cache->file == INVALID_HANDLE_VALUE
+            || cache->record_count >= GLSL_PROGRAM_CACHE_MAX_RECORDS)
+        return;
+
+    /* Shaders without a hash are shader model < 4 ones. */
+    if (!vshader || hshader || dshader || !shader_glsl_get_shader_hash(vshader)
+            || (gshader && !shader_glsl_get_shader_hash(gshader))
+            || (pshader && !shader_glsl_get_shader_hash(pshader)))
+        return;
+
+    memset(&record, 0, sizeof(record));
+
+    shader_data = vshader->backend_data;
+    record.vs_hash = shader_data->hash;
+    for (i = 0; i < shader_data->num_gl_shaders; ++i)
+    {
+        const struct vs_compile_args *args = &shader_data->gl_shaders.vs[i].args;
+
+        if (shader_data->gl_shaders.vs[i].id != key->vs_id)
+            continue;
+        /* The padding isn't initialised. */
+        record.vs_args.swizzle_map = args->swizzle_map;
+        record.vs_args.next_shader_input_count = args->next_shader_input_count;
+        memcpy(record.vs_args.interpolation_mode, args->interpolation_mode, sizeof(args->interpolation_mode));
+        record.vs_args.fog_src = args->fog_src;
+        record.vs_args.clip_enabled = args->clip_enabled;
+        record.vs_args.point_size = args->point_size;
+        record.vs_args.flatshading = args->flatshading;
+        record.vs_args.next_shader_type = args->next_shader_type;
+        break;
+    }
+    if (i == shader_data->num_gl_shaders)
+        return;
+
+    if (gshader)
+    {
+        shader_data = gshader->backend_data;
+        record.gs_hash = shader_data->hash;
+        for (i = 0; i < shader_data->num_gl_shaders; ++i)
+        {
+            if (shader_data->gl_shaders.gs[i].id == key->gs_id)
+                break;
+        }
+        if (i == shader_data->num_gl_shaders)
+            return;
+        record.gs_args = shader_data->gl_shaders.gs[i].args;
+    }
+
+    if (pshader)
+    {
+        shader_data = pshader->backend_data;
+        record.ps_hash = shader_data->hash;
+        for (i = 0; i < shader_data->num_gl_shaders; ++i)
+        {
+            if (shader_data->gl_shaders.ps[i].id == key->ps_id)
+                break;
+        }
+        if (i == shader_data->num_gl_shaders)
+            return;
+        record.ps_args = shader_data->gl_shaders.ps[i].args;
+    }
+
+    record.checksum = glsl_program_record_checksum(&record);
+
+    for (i = 0; i < cache->record_count; ++i)
+    {
+        if (cache->records[i].checksum == record.checksum && !memcmp(&cache->records[i], &record, sizeof(record)))
+            return;
+    }
+
+    if (!wined3d_array_reserve((void **)&cache->records, &cache->records_size,
+            cache->record_count + 1, sizeof(*cache->records)))
+        return;
+    cache->records[cache->record_count++] = record;
+
+    SetFilePointer(cache->file, 0, NULL, FILE_END);
+    if (!WriteFile(cache->file, &record, sizeof(record), &size, NULL) || size != sizeof(record))
+        WARN("Failed to write to the program cache.\n");
+}
+
 /* Context activation is done by the caller. */
 static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl, const struct wined3d_state *state,
         struct shader_glsl_priv *priv, struct glsl_context_data *ctx_data)
 {
     const struct wined3d_d3d_info *d3d_info = context_gl->c.d3d_info;
     const struct wined3d_gl_info *gl_info = context_gl->gl_info;
-    const struct wined3d_shader *pre_rasterization_shader;
     struct wined3d_shader *hshader, *dshader, *gshader;
     struct glsl_shader_prog_link *entry = NULL;
     struct wined3d_shader *vshader = NULL;
     struct wined3d_shader *pshader = NULL;
-    GLuint reorder_shader_id = 0;
     struct glsl_program_key key;
-    uint32_t attribs_map;
-    GLuint program_id;
-    unsigned int i;
     GLuint vs_id = 0;
     GLuint hs_id = 0;
     GLuint ds_id = 0;
     GLuint gs_id = 0;
     GLuint ps_id = 0;
-    struct list *ps_list, *vs_list;
-    struct wined3d_string_buffer *tmp_name;
+    struct list *ps_list = NULL, *vs_list = NULL;
 
     if (!(context_gl->c.shader_update_mask & (1u << WINED3D_SHADER_TYPE_VERTEX)) && ctx_data->glsl_program)
     {
@@ -10612,7 +10889,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
 
         find_vs_compile_args(state, vshader, &vs_compile_args, &context_gl->c);
         vs_id = find_glsl_vertex_shader(context_gl, priv, vshader, &vs_compile_args);
-        vs_list = &vshader->linked_programs;
+        vs_list = shader_glsl_get_linked_programs(vshader);
     }
     else if (priv->vertex_pipe == &glsl_vertex_pipe)
     {
@@ -10678,7 +10955,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         find_ps_compile_args(state, pshader, context_gl->c.stream_info.position_transformed,
                 &ps_compile_args, &context_gl->c);
         ps_id = find_glsl_fragment_shader(context_gl, priv, pshader, &ps_compile_args);
-        ps_list = &pshader->linked_programs;
+        ps_list = shader_glsl_get_linked_programs(pshader);
     }
     else if (priv->fragment_pipe == &glsl_fragment_pipe
             && !(vshader && vshader->reg_maps.shader_version.major >= 4))
@@ -10713,6 +10990,32 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     }
 
     /* If we get to this point, then no matching program exists, so we create one */
+    ctx_data->glsl_program = shader_glsl_create_graphics_program(context_gl, state, priv, &key,
+            vshader, hshader, dshader, gshader, pshader, vs_list, ps_list,
+            state->blend_state && state->blend_state->dual_source);
+    shader_glsl_record_program(priv, &key, vshader, hshader, dshader, gshader, pshader);
+}
+
+/* "state" is only needed for shader models < 4.
+ *
+ * Context activation is done by the caller. */
+static struct glsl_shader_prog_link *shader_glsl_create_graphics_program(const struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state, struct shader_glsl_priv *priv, const struct glsl_program_key *key,
+        struct wined3d_shader *vshader, struct wined3d_shader *hshader, struct wined3d_shader *dshader,
+        struct wined3d_shader *gshader, struct wined3d_shader *pshader, struct list *vs_list, struct list *ps_list,
+        bool dual_source)
+{
+    GLuint vs_id = key->vs_id, hs_id = key->hs_id, ds_id = key->ds_id, gs_id = key->gs_id, ps_id = key->ps_id;
+    const struct wined3d_d3d_info *d3d_info = context_gl->c.d3d_info;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    const struct wined3d_shader *pre_rasterization_shader;
+    struct wined3d_string_buffer *tmp_name;
+    struct glsl_shader_prog_link *entry;
+    GLuint reorder_shader_id = 0;
+    uint32_t attribs_map;
+    GLuint program_id;
+    unsigned int i;
+
     program_id = GL_EXTCALL(glCreateProgram());
     TRACE("Created new GLSL shader program %u.\n", program_id);
 
@@ -10729,9 +11032,6 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     entry->shader_controlled_clip_distances = 0;
     /* Add the hash table entry */
     add_glsl_program_entry(priv, entry);
-
-    /* Set the current program */
-    ctx_data->glsl_program = entry;
 
     /* Attach GLSL vshader */
     if (vs_id)
@@ -10796,7 +11096,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
             for (i = 0; i < WINED3D_MAX_RENDER_TARGETS; ++i)
             {
                 string_buffer_sprintf(tmp_name, "color_out%u", i);
-                if (state->blend_state && state->blend_state->dual_source)
+                if (dual_source)
                     GL_EXTCALL(glBindFragDataLocationIndexed(program_id, 0, i, tmp_name->buffer));
                 else
                     GL_EXTCALL(glBindFragDataLocation(program_id, i, tmp_name->buffer));
@@ -10832,7 +11132,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
 
         shader_glsl_init_transform_feedback(context_gl, priv, program_id, gshader);
 
-        list_add_head(&gshader->linked_programs, &entry->gs.shader_entry);
+        list_add_head(shader_glsl_get_linked_programs(gshader), &entry->gs.shader_entry);
     }
 
     /* Attach GLSL pshader */
@@ -10994,6 +11294,131 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
         if (entry->ps.color_key_location != -1)
             entry->constant_update_mask |= WINED3D_SHADER_CONST_FFP_COLOR_KEY;
     }
+
+    return entry;
+}
+
+/* Context activation is done by the caller. */
+static void shader_glsl_link_recorded_program(struct shader_glsl_priv *priv, struct wined3d_context_gl *context_gl,
+        const struct glsl_program_record *record, struct wined3d_shader *vshader, struct wined3d_shader *gshader,
+        struct wined3d_shader *pshader)
+{
+    struct glsl_program_key key = {0};
+    struct list *ps_list = NULL;
+
+    key.vs_id = find_glsl_vertex_shader(context_gl, priv, vshader, &record->vs_args);
+    if (gshader)
+        key.gs_id = find_glsl_geometry_shader(context_gl, priv, gshader, &record->gs_args);
+    if (pshader)
+    {
+        key.ps_id = find_glsl_fragment_shader(context_gl, priv, pshader, &record->ps_args);
+        ps_list = shader_glsl_get_linked_programs(pshader);
+    }
+    else if (!is_rasterization_disabled(gshader))
+    {
+        key.ps_id = shader_glsl_get_null_fragment_shader(priv, context_gl->gl_info);
+        ps_list = &priv->null_fragment_shader_programs;
+    }
+
+    if (!key.vs_id || get_glsl_program_entry(priv, &key))
+        return;
+
+    shader_glsl_create_graphics_program(context_gl, NULL, priv, &key, vshader, NULL, NULL,
+            gshader, pshader, shader_glsl_get_linked_programs(vshader), ps_list, record->ps_args.dual_source_blend);
+}
+
+static struct wined3d_shader *shader_glsl_find_shader(struct wined3d_device *device, uint64_t hash)
+{
+    struct wined3d_shader *shader;
+
+    LIST_FOR_EACH_ENTRY(shader, &device->shaders, struct wined3d_shader, shader_list_entry)
+    {
+        if (shader_glsl_get_shader_hash(shader) == hash)
+            return shader;
+    }
+
+    return NULL;
+}
+
+/* Link the programs that earlier runs used the new shader in, as far as their
+ * other shaders exist. */
+static void shader_glsl_precompile_programs(struct shader_glsl_priv *priv, struct wined3d_shader *shader)
+{
+    struct glsl_program_cache *cache = &priv->program_cache;
+    struct wined3d_device *device = shader->device;
+    struct wined3d_context_gl *context_gl = NULL;
+    struct glsl_shader_private *shader_data;
+    struct wined3d_shader *other;
+    uint32_t use_map = 0;
+    uint64_t hash;
+    SIZE_T i;
+
+    if (shader->backend_data)
+        return;
+
+    hash = shader_glsl_hash_shader(shader);
+    if ((other = shader_glsl_find_shader(device, hash)))
+    {
+        if (other->byte_code_size != shader->byte_code_size
+                || memcmp(other->byte_code, shader->byte_code, shader->byte_code_size))
+            return;
+        shader_data = other->backend_data;
+        ++shader_data->refcount;
+        shader->backend_data = shader_data;
+        return;
+    }
+
+    if (!(shader_data = calloc(1, sizeof(*shader_data))))
+        return;
+    shader_data->hash = hash;
+    shader_data->refcount = 1;
+    list_init(&shader_data->linked_programs);
+    shader->backend_data = shader_data;
+
+    shader_glsl_init_program_cache(cache);
+    if (cache->record_count)
+        WriteNoFence(&device->shader_creation_sync, 1);
+
+    for (i = 0; i < cache->record_count; ++i)
+    {
+        const struct glsl_program_record *record = &cache->records[i];
+        struct wined3d_shader *vs, *gs = NULL, *ps = NULL;
+
+        if (record->vs_hash != hash && record->gs_hash != hash && record->ps_hash != hash)
+            continue;
+
+        if (!(vs = shader_glsl_find_shader(device, record->vs_hash))
+                || (record->gs_hash && !(gs = shader_glsl_find_shader(device, record->gs_hash)))
+                || (record->ps_hash && !(ps = shader_glsl_find_shader(device, record->ps_hash))))
+            continue;
+
+        if (!context_gl)
+        {
+            context_gl = wined3d_context_gl(context_acquire(device, NULL, 0));
+            /* We can't change the program while transform feedback is active. */
+            if (context_gl->c.transform_feedback_active && !context_gl->c.transform_feedback_paused)
+            {
+                context_release(&context_gl->c);
+                return;
+            }
+            /* The recorded arguments don't depend on the current vertex attributes. */
+            use_map = context_gl->c.stream_info.use_map;
+            context_gl->c.stream_info.use_map = ~0u;
+        }
+
+        shader_glsl_link_recorded_program(priv, context_gl, record, vs, gs, ps);
+    }
+
+    if (context_gl)
+    {
+        const struct glsl_context_data *ctx_data = context_gl->c.shader_backend_data;
+        const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+
+        GL_EXTCALL(glUseProgram(ctx_data->glsl_program ? ctx_data->glsl_program->id : 0));
+        checkGLcall("glUseProgram");
+        context_gl->c.stream_info.use_map = use_map;
+        context_release(&context_gl->c);
+    }
 }
 
 static void shader_glsl_precompile(void *shader_priv, struct wined3d_shader *shader)
@@ -11006,6 +11431,13 @@ static void shader_glsl_precompile(void *shader_priv, struct wined3d_shader *sha
         context = context_acquire(device, NULL, 0);
         shader_glsl_compile_compute_shader(shader_priv, wined3d_context_gl(context), shader);
         context_release(context);
+    }
+    else if (shader->reg_maps.shader_version.major >= 4 && shader->byte_code
+            && (shader->reg_maps.shader_version.type == WINED3D_SHADER_TYPE_VERTEX
+            || shader->reg_maps.shader_version.type == WINED3D_SHADER_TYPE_GEOMETRY
+            || shader->reg_maps.shader_version.type == WINED3D_SHADER_TYPE_PIXEL))
+    {
+        shader_glsl_precompile_programs(shader_priv, shader);
     }
 }
 
@@ -11189,6 +11621,12 @@ static void shader_glsl_destroy(struct wined3d_shader *shader)
     const struct list *linked_programs;
     struct wined3d_context *context;
 
+    if (shader_data && shader_data->hash && --shader_data->refcount)
+    {
+        shader->backend_data = NULL;
+        return;
+    }
+
     if (!shader_data || !shader_data->num_gl_shaders)
     {
         free(shader_data);
@@ -11200,7 +11638,7 @@ static void shader_glsl_destroy(struct wined3d_shader *shader)
     gl_info = wined3d_context_gl(context)->gl_info;
 
     TRACE("Deleting linked programs.\n");
-    linked_programs = &shader->linked_programs;
+    linked_programs = shader_glsl_get_linked_programs(shader);
     if (!list_empty(linked_programs))
     {
         struct glsl_shader_prog_link *entry, *entry2;
@@ -11504,6 +11942,7 @@ static void shader_glsl_free(struct wined3d_device *device, struct wined3d_conte
     }
 
     wine_rb_destroy(&priv->program_lookup, NULL, NULL);
+    shader_glsl_cleanup_program_cache(&priv->program_cache);
     constant_free(&priv->pconst_heap);
     constant_free(&priv->vconst_heap);
     free(priv->stack);
