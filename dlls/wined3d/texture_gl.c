@@ -2128,6 +2128,37 @@ static BOOL wined3d_texture_load_renderbuffer(struct wined3d_texture *texture,
     return TRUE;
 }
 
+/* The macOS drivers wait for the GPU when glTexSubImage1D(), or
+ * glTexImage1D(), changes a texture that submitted or pending commands use.
+ * Dynamic 1D textures are typically small tables that are rewritten between
+ * draws, so give them a new GL texture for each upload of their whole
+ * contents instead. */
+static void wined3d_texture_gl_rename_1d(struct wined3d_texture_gl *texture_gl, struct wined3d_context_gl *context_gl)
+{
+    struct wined3d_device *device = texture_gl->t.resource.device;
+    struct gl_texture *gl_tex = &texture_gl->texture_rgb;
+
+    if (texture_gl->target != GL_TEXTURE_1D || texture_gl->t.level_count != 1
+            || !(texture_gl->t.resource.usage & WINED3DUSAGE_DYNAMIC)
+            || (texture_gl->t.resource.bind_flags & ~WINED3D_BIND_SHADER_RESOURCE) || !gl_tex->name)
+        return;
+
+    /* A texture that wasn't written yet can't be in use. */
+    if (!(texture_gl->t.flags & WINED3D_TEXTURE_GL_UPLOADED_1D))
+    {
+        texture_gl->t.flags |= WINED3D_TEXTURE_GL_UPLOADED_1D;
+        return;
+    }
+
+    context_gl_resource_released(device, gl_tex->name, FALSE);
+    wined3d_device_gl_retire_view_texture(wined3d_device_gl(device), context_gl, gl_tex->name);
+    gl_tex->name = 0;
+    texture_gl->t.flags &= ~WINED3D_TEXTURE_RGB_ALLOCATED;
+    wined3d_texture_gl_prepare_texture(texture_gl, context_gl, false);
+    device_invalidate_state(device, STATE_GRAPHICS_SHADER_RESOURCE_BINDING);
+    device_invalidate_state(device, STATE_COMPUTE_SHADER_RESOURCE_BINDING);
+}
+
 static BOOL wined3d_texture_gl_load_texture(struct wined3d_texture_gl *texture_gl,
         unsigned int sub_resource_idx, struct wined3d_context_gl *context_gl, bool srgb)
 {
@@ -2220,6 +2251,9 @@ static BOOL wined3d_texture_gl_load_texture(struct wined3d_texture_gl *texture_g
     wined3d_texture_get_pitch(&texture_gl->t, level, &src_row_pitch, &src_slice_pitch);
 
     format = texture_gl->t.resource.format;
+
+    if (!srgb)
+        wined3d_texture_gl_rename_1d(texture_gl, context_gl);
 
     wined3d_texture_get_memory(&texture_gl->t, sub_resource_idx, &context_gl->c, &data);
     wined3d_texture_gl_upload_data(&context_gl->c, wined3d_const_bo_address(&data), format, &src_box,
