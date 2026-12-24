@@ -3615,6 +3615,10 @@ void macdrv_set_view_superview(WineContentView *view, WineContentView *parent, W
         WineWindow* oldWindow = (WineWindow*)[view window];
         WineWindow* newWindow = (WineWindow*)[superview window];
 
+        /* On 10.9 and earlier, re-ordering a view within its current superview
+           can raise an exception and hang, so take it out first. */
+        if (floor(NSAppKitVersionNumber) <= 1265 /*NSAppKitVersionNumber10_9*/)
+            [view removeFromSuperview];
         if (prev)
             [superview addSubview:view positioned:NSWindowBelow relativeTo:prev];
         else
