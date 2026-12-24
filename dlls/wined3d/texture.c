@@ -2122,7 +2122,9 @@ void wined3d_texture_update_sub_resource(struct wined3d_texture *texture, unsign
     full_box = !box->left && !box->top && !box->front
             && box->right == width && box->bottom == height && box->back == depth;
 
-    if (texture->resource.access & WINED3D_RESOURCE_ACCESS_GPU || !full_box)
+    if (upload_bo->flags & UPLOAD_BO_MAPPED_DISCARD)
+        location = texture->resource.map_binding;
+    else if (texture->resource.access & WINED3D_RESOURCE_ACCESS_GPU || !full_box)
         location = WINED3D_LOCATION_TEXTURE_RGB;
     else if (upload_bo->addr.buffer_object)
         location = WINED3D_LOCATION_BUFFER;

@@ -447,6 +447,9 @@ static void wined3d_buffer_destroy_object(void *object)
         wined3d_buffer_unload_location(buffer, context, WINED3D_LOCATION_BUFFER);
         context_release(context);
     }
+    if (buffer->resource.client.shadow)
+        wined3d_client_memory_decref(buffer->resource.client.shadow);
+    free(buffer->shadow_copy);
     free(buffer->dirty_ranges);
 }
 
@@ -882,6 +885,86 @@ void wined3d_buffer_update_sub_resource(struct wined3d_buffer *buffer, struct wi
     {
         wined3d_buffer_copy_bo_address(buffer, context, offset, &upload_bo->addr, size);
     }
+}
+
+/* Upload what the application wrote to the shadow since the last upload. The
+ * application may already be writing the data of a later NOOVERWRITE map, which
+ * the draws before that map don't use. That's harmless as long as we read each
+ * part once: what we miss differs from our copy when that map is uploaded. */
+void wined3d_buffer_update_shadowed(struct wined3d_buffer *buffer, struct wined3d_context *context,
+        const struct upload_bo *upload_bo)
+{
+    static const unsigned int block_size = 256;
+    unsigned int size = buffer->resource.size, offset, count, i, range_count = 0;
+    const uint8_t *shadow = upload_bo->addr.addr;
+    struct wined3d_const_bo_address src;
+    struct wined3d_bo_address addr;
+    struct wined3d_range ranges[8];
+    uint8_t *copy, *map_ptr;
+
+    if (!buffer->shadow_copy && !(buffer->shadow_copy = malloc(size)))
+    {
+        ERR("Failed to allocate the shadow copy.\n");
+        wined3d_buffer_copy_bo_address(buffer, context, 0, &upload_bo->addr, size);
+        return;
+    }
+    copy = buffer->shadow_copy;
+    src.buffer_object = NULL;
+
+    if (upload_bo->flags & UPLOAD_BO_MAPPED_DISCARD)
+    {
+        memcpy(copy, shadow, size);
+        src.addr = copy;
+        wined3d_buffer_copy_bo_address(buffer, context, 0, &src, size);
+        return;
+    }
+
+    for (offset = 0; offset < size; offset += count)
+    {
+        count = min(size - offset, block_size);
+        if (!memcmp(copy + offset, shadow + offset, count))
+            continue;
+        memcpy(copy + offset, shadow + offset, count);
+
+        if (range_count && (range_count == ARRAY_SIZE(ranges)
+                || ranges[range_count - 1].offset + ranges[range_count - 1].size == offset))
+        {
+            ranges[range_count - 1].size = offset + count - ranges[range_count - 1].offset;
+        }
+        else
+        {
+            ranges[range_count].offset = offset;
+            ranges[range_count++].size = count;
+        }
+    }
+
+    if (!range_count)
+        return;
+
+    if (buffer->resource.pin_sysmem || !(buffer->flags & WINED3D_BUFFER_USE_BO))
+    {
+        for (i = 0; i < range_count; ++i)
+        {
+            src.addr = copy + ranges[i].offset;
+            wined3d_buffer_copy_bo_address(buffer, context, ranges[i].offset, &src, ranges[i].size);
+        }
+        return;
+    }
+
+    wined3d_buffer_load_location(buffer, context, WINED3D_LOCATION_BUFFER);
+    wined3d_buffer_acquire_bo_for_write(buffer, context);
+    wined3d_buffer_invalidate_location(buffer, ~WINED3D_LOCATION_BUFFER);
+
+    addr.buffer_object = buffer->buffer_object;
+    addr.addr = 0;
+    if (!(map_ptr = wined3d_context_map_bo_address(context, &addr, size, WINED3D_MAP_WRITE | WINED3D_MAP_NOOVERWRITE)))
+    {
+        ERR("Failed to map the buffer.\n");
+        return;
+    }
+    for (i = 0; i < range_count; ++i)
+        memcpy(map_ptr + ranges[i].offset, copy + ranges[i].offset, ranges[i].size);
+    wined3d_context_unmap_bo_address(context, &addr, range_count, ranges);
 }
 
 static void wined3d_buffer_init_data(struct wined3d_buffer *buffer,

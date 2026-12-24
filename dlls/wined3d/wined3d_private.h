@@ -2503,6 +2503,14 @@ bool wined3d_driver_info_init(struct wined3d_driver_info *driver_info,
 #define UPLOAD_BO_UPLOAD_ON_UNMAP   0x1
 #define UPLOAD_BO_RENAME_ON_UNMAP   0x2
 #define UPLOAD_BO_FREE_ON_UNMAP     0x4
+/* The data comes from a WINED3D_MAP_DISCARD map, put it where such a map would
+ * have written to. */
+#define UPLOAD_BO_MAPPED_DISCARD    0x8
+/* The data is client memory, see wined3d_client_memory_alloc(). */
+#define UPLOAD_BO_CLIENT_MEMORY     0x10
+/* The client memory stays in use for WINED3D_MAP_NOOVERWRITE maps, the client
+ * can write to it at any time. */
+#define UPLOAD_BO_SHADOWED          0x20
 
 struct upload_bo
 {
@@ -3250,6 +3258,12 @@ struct wined3d_client_resource
      * NOOVERWRITE maps from the client thread. */
     struct wined3d_bo_address addr;
 
+    /* Client memory with the resource's contents, for NOOVERWRITE maps when
+     * there's no persistently mapped address. */
+    void *shadow;
+    /* A NOOVERWRITE map would have needed a shadow. */
+    bool shadow_wanted;
+
     /* The currently mapped upload BO, if applicable, and box. */
     struct upload_bo mapped_upload;
     struct wined3d_box mapped_box;
@@ -3939,6 +3953,9 @@ struct wined3d_buffer
      * uploaded to BUFFER. */
     struct wined3d_range *dirty_ranges;
     SIZE_T dirty_range_count, dirty_ranges_capacity;
+
+    /* The part of resource.client.shadow the CS thread has uploaded. */
+    void *shadow_copy;
 };
 
 static inline struct wined3d_buffer *buffer_from_resource(struct wined3d_resource *resource)
@@ -3954,6 +3971,13 @@ static inline void wined3d_buffer_validate_user(struct wined3d_buffer *buffer)
     list_add_head(&buffer->buffer_object->users, &buffer->bo_user.entry);
 }
 
+void *wined3d_client_memory_alloc(size_t size);
+void wined3d_client_memory_incref(void *data);
+bool wined3d_client_memory_is_shared(const void *data);
+void wined3d_client_memory_decref(void *data);
+
+void wined3d_buffer_update_shadowed(struct wined3d_buffer *buffer, struct wined3d_context *context,
+        const struct upload_bo *upload_bo);
 void wined3d_buffer_acquire_bo_for_write(struct wined3d_buffer *buffer,
         struct wined3d_context *context);
 void wined3d_buffer_cleanup(struct wined3d_buffer *buffer);
