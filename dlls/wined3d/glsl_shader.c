@@ -133,6 +133,9 @@ struct glsl_program_record
     struct vs_compile_args vs_args;
     struct gs_compile_args gs_args;
     struct ps_compile_args ps_args;
+    /* Pixel shader texture units that had depth textures. There's a record for
+     * each combination that the program was used with. */
+    struct wined3d_depth_map ps_depth_map;
     uint64_t checksum;
 };
 
@@ -145,7 +148,7 @@ struct glsl_program_cache_header
 
 /* Increase this if the meaning of the compile arguments changes without
  * changing the size of the record. */
-#define GLSL_PROGRAM_CACHE_VERSION 1
+#define GLSL_PROGRAM_CACHE_VERSION 3
 #define GLSL_PROGRAM_CACHE_MAX_RECORDS 8192
 
 struct glsl_program_cache
@@ -180,6 +183,8 @@ struct shader_glsl_priv
     struct list null_fragment_shader_programs;
 
     struct glsl_program_cache program_cache;
+    /* 2D, 2D array and cube; fixed point and float. */
+    GLuint dummy_depth_textures[2][3];
 };
 
 struct glsl_vs_program
@@ -292,6 +297,10 @@ struct glsl_shader_prog_link
     DWORD shader_controlled_clip_distances : 1;
     DWORD clip_distance_mask : 8; /* WINED3D_MAX_CLIP_DISTANCES, 8 */
     DWORD padding : 23;
+    /* 1-based index in the program cache. */
+    unsigned int record_idx;
+    unsigned int depth_maps_count;
+    struct wined3d_depth_map depth_maps[8];
 };
 
 struct glsl_program_key
@@ -10763,8 +10772,72 @@ static uint64_t shader_glsl_get_shader_hash(const struct wined3d_shader *shader)
     return shader_data ? shader_data->hash : 0;
 }
 
+static bool shader_glsl_has_depth_map(const struct glsl_shader_prog_link *entry, struct wined3d_depth_map map)
+{
+    unsigned int i;
+
+    for (i = 0; i < entry->depth_maps_count; ++i)
+    {
+        if (entry->depth_maps[i].depth == map.depth && entry->depth_maps[i].float_depth == map.float_depth)
+            return true;
+    }
+
+    return false;
+}
+
+static void shader_glsl_add_depth_map(struct glsl_shader_prog_link *entry, struct wined3d_depth_map map)
+{
+    if (entry->depth_maps_count < ARRAY_SIZE(entry->depth_maps) && !shader_glsl_has_depth_map(entry, map))
+        entry->depth_maps[entry->depth_maps_count++] = map;
+}
+
+/* Returns the 1-based index of the record. */
+static unsigned int shader_glsl_add_program_record(struct glsl_program_cache *cache, struct glsl_program_record *record)
+{
+    DWORD size;
+    SIZE_T i;
+
+    record->checksum = glsl_program_record_checksum(record);
+
+    for (i = 0; i < cache->record_count; ++i)
+    {
+        if (cache->records[i].checksum == record->checksum && !memcmp(&cache->records[i], record, sizeof(*record)))
+            return i + 1;
+    }
+
+    if (cache->record_count >= GLSL_PROGRAM_CACHE_MAX_RECORDS
+            || !wined3d_array_reserve((void **)&cache->records, &cache->records_size,
+            cache->record_count + 1, sizeof(*cache->records)))
+        return 0;
+    cache->records[cache->record_count++] = *record;
+
+    SetFilePointer(cache->file, 0, NULL, FILE_END);
+    if (!WriteFile(cache->file, record, sizeof(*record), &size, NULL) || size != sizeof(*record))
+        WARN("Failed to write to the program cache.\n");
+
+    return cache->record_count;
+}
+
+/* Remember the depth textures that a known program is used with. */
+static void shader_glsl_record_depth_map(struct shader_glsl_priv *priv,
+        struct glsl_shader_prog_link *entry, struct wined3d_depth_map map)
+{
+    struct glsl_program_cache *cache = &priv->program_cache;
+    struct glsl_program_record record;
+
+    if (!entry->record_idx || shader_glsl_has_depth_map(entry, map)
+            || entry->depth_maps_count == ARRAY_SIZE(entry->depth_maps))
+        return;
+
+    shader_glsl_add_depth_map(entry, map);
+    record = cache->records[entry->record_idx - 1];
+    record.ps_depth_map = map;
+    shader_glsl_add_program_record(cache, &record);
+}
+
 /* Remember a program for the next run. */
-static void shader_glsl_record_program(struct shader_glsl_priv *priv, const struct glsl_program_key *key,
+static void shader_glsl_record_program(struct shader_glsl_priv *priv, struct wined3d_depth_map ps_depth_map,
+        struct glsl_shader_prog_link *entry, const struct glsl_program_key *key,
         const struct wined3d_shader *vshader, const struct wined3d_shader *hshader,
         const struct wined3d_shader *dshader, const struct wined3d_shader *gshader,
         const struct wined3d_shader *pshader)
@@ -10773,7 +10846,6 @@ static void shader_glsl_record_program(struct shader_glsl_priv *priv, const stru
     const struct glsl_shader_private *shader_data;
     struct glsl_program_record record;
     SIZE_T i;
-    DWORD size;
 
     if (!cache->initialised || cache->file == INVALID_HANDLE_VALUE
             || cache->record_count >= GLSL_PROGRAM_CACHE_MAX_RECORDS)
@@ -10837,22 +10909,11 @@ static void shader_glsl_record_program(struct shader_glsl_priv *priv, const stru
         record.ps_args = shader_data->gl_shaders.ps[i].args;
     }
 
-    record.checksum = glsl_program_record_checksum(&record);
+    if (pshader)
+        record.ps_depth_map = ps_depth_map;
 
-    for (i = 0; i < cache->record_count; ++i)
-    {
-        if (cache->records[i].checksum == record.checksum && !memcmp(&cache->records[i], &record, sizeof(record)))
-            return;
-    }
-
-    if (!wined3d_array_reserve((void **)&cache->records, &cache->records_size,
-            cache->record_count + 1, sizeof(*cache->records)))
-        return;
-    cache->records[cache->record_count++] = record;
-
-    SetFilePointer(cache->file, 0, NULL, FILE_END);
-    if (!WriteFile(cache->file, &record, sizeof(record), &size, NULL) || size != sizeof(record))
-        WARN("Failed to write to the program cache.\n");
+    shader_glsl_add_depth_map(entry, record.ps_depth_map);
+    entry->record_idx = shader_glsl_add_program_record(cache, &record);
 }
 
 /* Context activation is done by the caller. */
@@ -10993,7 +11054,7 @@ static void set_glsl_shader_program(const struct wined3d_context_gl *context_gl,
     ctx_data->glsl_program = shader_glsl_create_graphics_program(context_gl, state, priv, &key,
             vshader, hshader, dshader, gshader, pshader, vs_list, ps_list,
             state->blend_state && state->blend_state->dual_source);
-    shader_glsl_record_program(priv, &key, vshader, hshader, dshader, gshader, pshader);
+    shader_glsl_record_program(priv, context_gl->ps_depth_map, ctx_data->glsl_program, &key, vshader, hshader, dshader, gshader, pshader);
 }
 
 /* "state" is only needed for shader models < 4.
@@ -11030,6 +11091,8 @@ static struct glsl_shader_prog_link *shader_glsl_create_graphics_program(const s
     entry->cs.id = 0;
     entry->constant_version = 0;
     entry->shader_controlled_clip_distances = 0;
+    entry->record_idx = 0;
+    entry->depth_maps_count = 0;
     /* Add the hash table entry */
     add_glsl_program_entry(priv, entry);
 
@@ -11299,11 +11362,110 @@ static struct glsl_shader_prog_link *shader_glsl_create_graphics_program(const s
 }
 
 /* Context activation is done by the caller. */
+static void shader_glsl_bind_dummy_depth_texture(struct shader_glsl_priv *priv, struct wined3d_context_gl *context_gl,
+        enum wined3d_shader_resource_type type, bool float_depth, bool compare)
+{
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    static const GLfloat depth = 1.0f;
+    unsigned int idx, i;
+    GLenum target;
+    GLuint *name;
+
+    switch (type)
+    {
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2D:
+            target = GL_TEXTURE_2D;
+            idx = 0;
+            break;
+
+        case WINED3D_SHADER_RESOURCE_TEXTURE_2DARRAY:
+            target = GL_TEXTURE_2D_ARRAY;
+            idx = 1;
+            break;
+
+        case WINED3D_SHADER_RESOURCE_TEXTURE_CUBE:
+            target = GL_TEXTURE_CUBE_MAP;
+            idx = 2;
+            break;
+
+        default:
+            return;
+    }
+
+    name = &priv->dummy_depth_textures[float_depth][idx];
+    if (*name)
+    {
+        wined3d_context_gl_bind_texture(context_gl, target, *name);
+    }
+    else
+    {
+        GLenum format = float_depth ? GL_DEPTH_COMPONENT32F : GL_DEPTH_COMPONENT24;
+
+        gl_info->gl_ops.gl.p_glGenTextures(1, name);
+        wined3d_context_gl_bind_texture(context_gl, target, *name);
+        if (target == GL_TEXTURE_2D_ARRAY)
+        {
+            GL_EXTCALL(glTexImage3D(target, 0, format, 1, 1, 1, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth));
+        }
+        else if (target == GL_TEXTURE_CUBE_MAP)
+        {
+            for (i = 0; i < 6; ++i)
+                gl_info->gl_ops.gl.p_glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i,
+                        0, format, 1, 1, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+        }
+        else
+        {
+            gl_info->gl_ops.gl.p_glTexImage2D(target, 0, format, 1, 1, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+        }
+        gl_info->gl_ops.gl.p_glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        gl_info->gl_ops.gl.p_glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    gl_info->gl_ops.gl.p_glTexParameteri(target, GL_TEXTURE_COMPARE_MODE,
+            compare ? GL_COMPARE_REF_TO_TEXTURE : GL_NONE);
+    checkGLcall("bind dummy depth texture");
+}
+
+/* Bind textures like the ones the program was used with, or unbind them.
+ *
+ * Context activation is done by the caller. */
+static void shader_glsl_bind_recorded_textures(struct shader_glsl_priv *priv, struct wined3d_context_gl *context_gl,
+        const struct glsl_program_record *record, const struct wined3d_shader *pshader, bool bind)
+{
+    const struct wined3d_shader_reg_maps *reg_maps = &pshader->reg_maps;
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    unsigned int i, unit;
+
+    for (i = 0; i < reg_maps->sampler_map.count; ++i)
+    {
+        const struct wined3d_shader_sampler_map_entry *entry = &reg_maps->sampler_map.entries[i];
+
+        unit = shader_glsl_map_tex_unit(&context_gl->c, &reg_maps->shader_version, entry->bind_idx);
+        if (unit >= gl_info->limits.combined_samplers)
+            continue;
+
+        wined3d_context_gl_active_texture(context_gl, gl_info, unit);
+        wined3d_context_gl_bind_texture(context_gl, GL_NONE, 0);
+        if (gl_info->supported[ARB_SAMPLER_OBJECTS])
+            GL_EXTCALL(glBindSampler(unit, 0));
+
+        if (bind && entry->bind_idx < 32 && (record->ps_depth_map.depth & (1u << entry->bind_idx)))
+            shader_glsl_bind_dummy_depth_texture(priv, context_gl, reg_maps->resource_info[entry->resource_idx].type,
+                    !!(record->ps_depth_map.float_depth & (1u << entry->bind_idx)),
+                    entry->sampler_idx < 32 && (reg_maps->sampler_comparison_mode & (1u << entry->sampler_idx)));
+    }
+
+    context_gl->c.update_shader_resource_bindings = 1;
+    context_gl->c.update_compute_shader_resource_bindings = 1;
+}
+
+/* Context activation is done by the caller. */
 static void shader_glsl_link_recorded_program(struct shader_glsl_priv *priv, struct wined3d_context_gl *context_gl,
         const struct glsl_program_record *record, struct wined3d_shader *vshader, struct wined3d_shader *gshader,
         struct wined3d_shader *pshader)
 {
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
     struct glsl_program_key key = {0};
+    struct glsl_shader_prog_link *entry;
     struct list *ps_list = NULL;
 
     key.vs_id = find_glsl_vertex_shader(context_gl, priv, vshader, &record->vs_args);
@@ -11316,15 +11478,37 @@ static void shader_glsl_link_recorded_program(struct shader_glsl_priv *priv, str
     }
     else if (!is_rasterization_disabled(gshader))
     {
-        key.ps_id = shader_glsl_get_null_fragment_shader(priv, context_gl->gl_info);
+        key.ps_id = shader_glsl_get_null_fragment_shader(priv, gl_info);
         ps_list = &priv->null_fragment_shader_programs;
     }
 
-    if (!key.vs_id || get_glsl_program_entry(priv, &key))
+    if (!key.vs_id)
         return;
 
-    shader_glsl_create_graphics_program(context_gl, NULL, priv, &key, vshader, NULL, NULL,
-            gshader, pshader, shader_glsl_get_linked_programs(vshader), ps_list, record->ps_args.dual_source_blend);
+    if ((entry = get_glsl_program_entry(priv, &key)))
+    {
+        if (shader_glsl_has_depth_map(entry, record->ps_depth_map))
+            return;
+    }
+    else if (!(entry = shader_glsl_create_graphics_program(context_gl, NULL, priv, &key, vshader, NULL, NULL,
+            gshader, pshader, shader_glsl_get_linked_programs(vshader), ps_list, record->ps_args.dual_source_blend)))
+    {
+        return;
+    }
+    if (!entry->record_idx)
+        entry->record_idx = record - priv->program_cache.records + 1;
+    shader_glsl_add_depth_map(entry, record->ps_depth_map);
+
+    /* Some drivers, like the ones in Mac OS X, only compile a program for the
+     * GPU in its first draw. Validating the program makes them do it here.
+     * They compile it again if a depth texture takes the place of another
+     * texture. */
+    if (pshader)
+        shader_glsl_bind_recorded_textures(priv, context_gl, record, pshader, true);
+    GL_EXTCALL(glValidateProgram(entry->id));
+    checkGLcall("glValidateProgram");
+    if (pshader)
+        shader_glsl_bind_recorded_textures(priv, context_gl, record, pshader, false);
 }
 
 static struct wined3d_shader *shader_glsl_find_shader(struct wined3d_device *device, uint64_t hash)
@@ -11507,6 +11691,7 @@ static void shader_glsl_apply_draw_state(void *shader_priv, struct wined3d_conte
         const struct wined3d_state *state)
 {
     struct wined3d_context_gl *context_gl = wined3d_context_gl(context);
+    const struct glsl_context_data *ctx_data = context->shader_backend_data;
     struct shader_glsl_priv *priv = shader_priv;
 
     shader_glsl_update_legacy_states(context_gl, state);
@@ -11517,6 +11702,9 @@ static void shader_glsl_apply_draw_state(void *shader_priv, struct wined3d_conte
 
     if (context->shader_update_mask & ~(1u << WINED3D_SHADER_TYPE_COMPUTE))
         shader_glsl_update_graphics_program(priv, context_gl, state);
+
+    if (state->shader[WINED3D_SHADER_TYPE_PIXEL] && ctx_data->glsl_program)
+        shader_glsl_record_depth_map(priv, ctx_data->glsl_program, context_gl->ps_depth_map);
 
     if (context->constant_update_mask)
         shader_glsl_load_constants(priv, context, state);
@@ -11940,6 +12128,13 @@ static void shader_glsl_free(struct wined3d_device *device, struct wined3d_conte
         }
         GL_EXTCALL(glDeleteShader(priv->null_fragment_shader));
     }
+
+    /* There's no context if creating the device failed. Names that weren't
+     * used are 0. */
+    if (context)
+        wined3d_context_gl(context)->gl_info->gl_ops.gl.p_glDeleteTextures(
+                ARRAY_SIZE(priv->dummy_depth_textures) * ARRAY_SIZE(*priv->dummy_depth_textures),
+                &priv->dummy_depth_textures[0][0]);
 
     wine_rb_destroy(&priv->program_lookup, NULL, NULL);
     shader_glsl_cleanup_program_cache(&priv->program_cache);

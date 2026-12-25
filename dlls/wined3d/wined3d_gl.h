@@ -641,6 +641,13 @@ struct wined3d_context_gl
 
     uint32_t default_attrib_value_set;
 
+    /* Pixel shader resources that are depth textures. */
+    struct wined3d_depth_map
+    {
+        uint32_t depth;
+        uint32_t float_depth;
+    } ps_depth_map;
+
     GLenum tracking_parm; /* Which source is tracking current colour. */
     GLenum untracked_materials[2];
     SIZE blit_size;
