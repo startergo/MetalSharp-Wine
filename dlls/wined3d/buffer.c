@@ -119,6 +119,12 @@ static void wined3d_buffer_invalidate_range(struct wined3d_buffer *buffer, DWORD
 
     if ((location & WINED3D_LOCATION_BUFFER) && (buffer->flags & WINED3D_BUFFER_USE_BO))
         buffer_invalidate_bo_range(buffer, offset, size);
+    /* Writing to either location makes the slice in the ring stale. */
+    if ((location & (WINED3D_LOCATION_BUFFER | WINED3D_LOCATION_SYSMEM)) && buffer->ub_ring.generation)
+    {
+        buffer->ub_ring.generation = 0;
+        buffer->ub_ring.stale_stages = ~0u;
+    }
 
     buffer->locations &= ~location;
 
@@ -832,11 +838,29 @@ void wined3d_buffer_copy(struct wined3d_buffer *dst_buffer, unsigned int dst_off
     context_release(context);
 }
 
+/* Constant buffers which are drawn with from the uniform ring buffer only need
+ * their contents in system memory. */
+static bool wined3d_buffer_update_ub_ring(struct wined3d_buffer *buffer,
+        struct wined3d_context *context, const void *data)
+{
+    if (!buffer->ub_ring.allowed || !wined3d_buffer_prepare_location(buffer, context, WINED3D_LOCATION_SYSMEM))
+        return false;
+
+    memcpy(buffer->resource.heap_memory, data, buffer->resource.size);
+    wined3d_buffer_validate_location(buffer, WINED3D_LOCATION_SYSMEM);
+    wined3d_buffer_invalidate_location(buffer, ~WINED3D_LOCATION_SYSMEM);
+    return true;
+}
+
 void wined3d_buffer_update_sub_resource(struct wined3d_buffer *buffer, struct wined3d_context *context,
         const struct upload_bo *upload_bo, unsigned int offset, unsigned int size)
 {
     struct wined3d_bo *bo = upload_bo->addr.buffer_object;
     uint32_t flags = upload_bo->flags;
+
+    if (!bo && !offset && size == buffer->resource.size
+            && wined3d_buffer_update_ub_ring(buffer, context, upload_bo->addr.addr))
+        return;
 
     /* Try to take this buffer for COW. Don't take it if we've saturated the
      * refcount. */
@@ -899,6 +923,9 @@ void wined3d_buffer_update_shadowed(struct wined3d_buffer *buffer, struct wined3
     struct wined3d_bo_address addr;
     struct wined3d_range ranges[8];
     uint8_t *copy, *map_ptr;
+
+    if (wined3d_buffer_update_ub_ring(buffer, context, shadow))
+        return;
 
     if (!buffer->shadow_copy && !(buffer->shadow_copy = malloc(size)))
     {
@@ -1208,6 +1235,13 @@ HRESULT wined3d_buffer_gl_init(struct wined3d_buffer_gl *buffer_gl, struct wined
         TRACE("Not creating a BO because the buffer has dynamic usage and no GL support.\n");
     else
         buffer_gl->b.flags |= WINED3D_BUFFER_USE_BO;
+
+    /* Without persistent maps every update of a constant buffer is a buffer
+     * upload of its own. That's expensive in the Mac OS X drivers. */
+    buffer_gl->b.ub_ring.allowed = (buffer_gl->b.flags & WINED3D_BUFFER_USE_BO)
+            && desc->bind_flags == WINED3D_BIND_CONSTANT_BUFFER && desc->byte_width <= WINED3D_UB_RING_MAX_BUFFER_SIZE
+            && gl_info->supported[ARB_UNIFORM_BUFFER_OBJECT] && gl_info->supported[ARB_MAP_BUFFER_RANGE]
+            && !gl_info->supported[ARB_BUFFER_STORAGE];
 
     return wined3d_buffer_init(&buffer_gl->b, device, desc, data, parent, parent_ops, &wined3d_buffer_gl_ops);
 }

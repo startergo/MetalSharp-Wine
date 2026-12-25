@@ -3957,6 +3957,19 @@ struct wined3d_buffer
 
     /* The part of resource.client.shadow the CS thread has uploaded. */
     void *shadow_copy;
+
+    /* Constant buffers which are drawn with from a slice of the uniform ring
+     * buffer of the GL context, see wined3d_context_gl_load_ub_ring(). */
+    struct
+    {
+        bool allowed;
+        /* The generation of the ring which "offset" belongs to, 0 if the
+         * contents aren't in a ring. */
+        unsigned int generation;
+        unsigned int offset;
+        /* Shader stages which may still have something else bound. */
+        uint32_t stale_stages;
+    } ub_ring;
 };
 
 static inline struct wined3d_buffer *buffer_from_resource(struct wined3d_resource *resource)

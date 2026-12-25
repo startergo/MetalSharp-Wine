@@ -1284,6 +1284,15 @@ static void state_cb(struct wined3d_context *context, const struct wined3d_state
         }
 
         buffer = buffer_state->buffer;
+        buffer->ub_ring.stale_stages &= ~(1u << shader_type);
+        if (buffer->ub_ring.generation && buffer->ub_ring.generation == wined3d_context_gl(context)->ub_ring.generation)
+        {
+            GL_EXTCALL(glBindBufferRange(GL_UNIFORM_BUFFER, base + i,
+                    wined3d_context_gl(context)->ub_ring.id, buffer->ub_ring.offset + buffer_state->offset,
+                    min(buffer_state->size, buffer->resource.size - buffer_state->offset)));
+            continue;
+        }
+
         bo_gl = wined3d_bo_gl(buffer->buffer_object);
         GL_EXTCALL(glBindBufferRange(GL_UNIFORM_BUFFER, base + i,
                 bo_gl->id, bo_gl->b.buffer_offset + buffer_state->offset,

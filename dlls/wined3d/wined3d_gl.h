@@ -708,6 +708,15 @@ struct wined3d_context_gl
      * without attachments when ARB_framebuffer_no_attachments is missing. */
     GLuint dummy_fbo, dummy_rb;
 
+    /* Uniform buffer which the constant buffers used by draws are written to
+     * one after another. */
+    struct
+    {
+        GLuint id;
+        unsigned int generation;
+        unsigned int offset, alignment;
+    } ub_ring;
+
     /* Uniform buffer for packed ld-only resources. */
     GLuint ld_buffer;
     struct wined3d_ld_buffer_entry
@@ -1104,6 +1113,10 @@ void wined3d_sampler_gl_bind(struct wined3d_sampler_gl *sampler_gl, unsigned int
         struct wined3d_texture_gl *texture_gl, const struct wined3d_context_gl *context_gl);
 void wined3d_sampler_gl_init(struct wined3d_sampler_gl *sampler_gl, struct wined3d_device *device,
         const struct wined3d_sampler_desc *desc, void *parent, const struct wined3d_parent_ops *parent_ops);
+
+/* All the constant buffers of a draw fit into the ring. */
+#define WINED3D_UB_RING_MAX_BUFFER_SIZE 0x10000
+#define WINED3D_UB_RING_SIZE            0x800000
 
 struct wined3d_buffer_gl
 {
