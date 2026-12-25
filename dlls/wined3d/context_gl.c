@@ -1375,6 +1375,8 @@ static void wined3d_context_gl_cleanup(struct wined3d_context_gl *context_gl)
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->blit_vbo));
         if (context_gl->ld_buffer)
             GL_EXTCALL(glDeleteBuffers(1, &context_gl->ld_buffer));
+        if (context_gl->ub_ring.id)
+            GL_EXTCALL(glDeleteBuffers(1, &context_gl->ub_ring.id));
         if (context_gl->dummy_fbo)
             gl_info->fbo_ops.glDeleteFramebuffers(1, &context_gl->dummy_fbo);
         if (context_gl->dummy_rb)
@@ -4233,6 +4235,126 @@ static bool is_resource_rtv_bound(const struct wined3d_state *state, const struc
     return false;
 }
 
+static bool wined3d_context_gl_needs_ub_ring_slice(const struct wined3d_context_gl *context_gl,
+        const struct wined3d_buffer *buffer)
+{
+    return buffer && buffer->ub_ring.allowed && (buffer->locations & WINED3D_LOCATION_SYSMEM)
+            && (!buffer->ub_ring.generation || buffer->ub_ring.generation != context_gl->ub_ring.generation);
+}
+
+/* Collect the constant buffers of a draw which need a slice of the ring. A
+ * buffer which is bound more than once needs only one. */
+static unsigned int wined3d_context_gl_get_ub_ring_buffers(const struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state, unsigned int shader_mask, struct wined3d_buffer **buffers,
+        unsigned int *size)
+{
+    unsigned int i, j, k, count = 0;
+
+    *size = 0;
+    for (i = 0; i < WINED3D_SHADER_TYPE_COUNT; ++i)
+    {
+        if (!(shader_mask & (1u << i)) || !state->shader[i])
+            continue;
+
+        for (j = 0; j < WINED3D_MAX_CBS; ++j)
+        {
+            struct wined3d_buffer *buffer = state->cb[i][j].buffer;
+
+            if (!wined3d_context_gl_needs_ub_ring_slice(context_gl, buffer))
+                continue;
+
+            for (k = 0; k < count; ++k)
+            {
+                if (buffers[k] == buffer)
+                    break;
+            }
+            if (k < count)
+                continue;
+
+            buffers[count++] = buffer;
+            *size += align(buffer->resource.size, context_gl->ub_ring.alignment);
+        }
+    }
+
+    return count;
+}
+
+/* Write the constant buffers which changed since they were last drawn with to
+ * the ring, all of them with a single map. When the ring is full it gets new
+ * storage; draws which used the old storage keep it. That starts a new
+ * generation, i.e. the slices in the old storage are no longer used. */
+static void wined3d_context_gl_load_ub_ring(struct wined3d_context_gl *context_gl,
+        const struct wined3d_state *state, unsigned int shader_mask)
+{
+    struct wined3d_buffer *buffers[WINED3D_SHADER_TYPE_COUNT * WINED3D_MAX_CBS];
+    const struct wined3d_gl_info *gl_info = context_gl->gl_info;
+    unsigned int size, offset, count, i;
+    static LONG generation;
+    uint8_t *map_ptr;
+
+    if (!context_gl->ub_ring.alignment)
+    {
+        GLint alignment = 0;
+
+        if (!gl_info->supported[ARB_UNIFORM_BUFFER_OBJECT])
+            return;
+        gl_info->gl_ops.gl.p_glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &alignment);
+        context_gl->ub_ring.alignment = max(alignment, 256);
+    }
+
+    if (!(count = wined3d_context_gl_get_ub_ring_buffers(context_gl, state, shader_mask, buffers, &size)))
+        return;
+
+    if (!context_gl->ub_ring.id)
+        GL_EXTCALL(glGenBuffers(1, &context_gl->ub_ring.id));
+    GL_EXTCALL(glBindBuffer(GL_UNIFORM_BUFFER, context_gl->ub_ring.id));
+
+    if (!context_gl->ub_ring.generation || size > WINED3D_UB_RING_SIZE - context_gl->ub_ring.offset)
+    {
+        GL_EXTCALL(glBufferData(GL_UNIFORM_BUFFER, WINED3D_UB_RING_SIZE, NULL, GL_STREAM_DRAW));
+        while (!(context_gl->ub_ring.generation = InterlockedIncrement(&generation)))
+            ;
+        context_gl->ub_ring.offset = 0;
+        count = wined3d_context_gl_get_ub_ring_buffers(context_gl, state, shader_mask, buffers, &size);
+    }
+
+    if (!(map_ptr = GL_EXTCALL(glMapBufferRange(GL_UNIFORM_BUFFER, context_gl->ub_ring.offset, size,
+            GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_FLUSH_EXPLICIT_BIT))))
+    {
+        /* The caller loads the buffers into their own buffer objects. */
+        ERR("Failed to map the uniform ring buffer.\n");
+        checkGLcall("map uniform ring buffer");
+        return;
+    }
+
+    for (i = 0, offset = 0; i < count; ++i)
+    {
+        struct wined3d_buffer *buffer = buffers[i];
+        unsigned int slice_size = align(buffer->resource.size, context_gl->ub_ring.alignment);
+
+        memcpy(map_ptr + offset, buffer->resource.heap_memory, buffer->resource.size);
+        /* The GPU may count the size of a constant buffer in units of the
+         * alignment; shaders read 0 behind the end of the buffer. */
+        memset(map_ptr + offset + buffer->resource.size, 0, slice_size - buffer->resource.size);
+        buffer->ub_ring.generation = context_gl->ub_ring.generation;
+        buffer->ub_ring.offset = context_gl->ub_ring.offset + offset;
+        buffer->ub_ring.stale_stages = ~0u;
+        offset += slice_size;
+    }
+
+    GL_EXTCALL(glFlushMappedBufferRange(GL_UNIFORM_BUFFER, 0, offset));
+    if (!GL_EXTCALL(glUnmapBuffer(GL_UNIFORM_BUFFER)))
+    {
+        /* The contents of the whole ring are lost, including the slices of
+         * earlier draws. Without a generation none of them is used, and the
+         * next draw which needs the ring gives it new storage. */
+        WARN("The contents of the uniform ring buffer were lost.\n");
+        context_gl->ub_ring.generation = 0;
+    }
+    checkGLcall("write uniform ring buffer");
+    context_gl->ub_ring.offset += offset;
+}
+
 static void context_gl_load_shader_resources(struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state, unsigned int shader_mask)
 {
@@ -4243,6 +4365,8 @@ static void context_gl_load_shader_resources(struct wined3d_context_gl *context_
     struct wined3d_shader *shader;
     struct wined3d_buffer *buffer;
     unsigned int i, j;
+
+    wined3d_context_gl_load_ub_ring(context_gl, state, shader_mask);
 
     for (i = 0; i < WINED3D_SHADER_TYPE_COUNT; ++i)
     {
@@ -4277,9 +4401,21 @@ static void context_gl_load_shader_resources(struct wined3d_context_gl *context_
                 continue;
 
             buffer = state->cb[i][j].buffer;
+            if (buffer->ub_ring.generation && buffer->ub_ring.generation == context_gl->ub_ring.generation)
+            {
+                if (buffer->ub_ring.stale_stages & (1u << i))
+                    device_invalidate_state(context_gl->c.device, STATE_CONSTANT_BUFFER(i));
+                continue;
+            }
+            if (buffer->ub_ring.generation)
+            {
+                /* The slice can't be used, but it may still be bound. */
+                buffer->ub_ring.generation = 0;
+                buffer->ub_ring.stale_stages = ~0u;
+            }
             wined3d_buffer_load(buffer, &context_gl->c, state);
             wined3d_context_gl_reference_buffer(context_gl, buffer);
-            if (!buffer->bo_user.valid)
+            if (!buffer->bo_user.valid || (buffer->ub_ring.stale_stages & (1u << i)))
                 device_invalidate_state(context_gl->c.device, STATE_CONSTANT_BUFFER(i));
         }
 
