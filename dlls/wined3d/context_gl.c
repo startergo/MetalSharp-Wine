@@ -4052,6 +4052,21 @@ static void wined3d_context_gl_update_ld_buffer(struct wined3d_context_gl *conte
     context_gl->ld_buffer_entry_count = reg_maps->packed_ld_count;
 }
 
+static bool wined3d_format_id_is_float_depth(enum wined3d_format_id id)
+{
+    switch (id)
+    {
+        case WINED3DFMT_R32_TYPELESS:
+        case WINED3DFMT_D32_FLOAT:
+        case WINED3DFMT_R32G8X24_TYPELESS:
+        case WINED3DFMT_D32_FLOAT_S8X24_UINT:
+            return true;
+
+        default:
+            return false;
+    }
+}
+
 static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *context_gl,
         const struct wined3d_state *state, enum wined3d_shader_type shader_type)
 {
@@ -4060,6 +4075,7 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
     const struct wined3d_device *device = context_gl->c.device;
     struct wined3d_shader_sampler_map_entry *entry;
     struct wined3d_shader_resource_view *view;
+    struct wined3d_depth_map depth_map = {0};
     const struct wined3d_shader *shader;
     const unsigned int *tex_unit_map;
     struct wined3d_sampler *sampler;
@@ -4124,6 +4140,13 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
                 sampler = device->null_sampler;
             wined3d_shader_resource_view_gl_bind(wined3d_shader_resource_view_gl(view),
                     bind_idx, wined3d_sampler_gl(sampler), context_gl);
+
+            if (entry->bind_idx < 32 && (view->resource->bind_flags & WINED3D_BIND_DEPTH_STENCIL))
+            {
+                depth_map.depth |= 1u << entry->bind_idx;
+                if (wined3d_format_id_is_float_depth(view->resource->format->id))
+                    depth_map.float_depth |= 1u << entry->bind_idx;
+            }
         }
         else
         {
@@ -4134,6 +4157,9 @@ static void wined3d_context_gl_bind_shader_resources(struct wined3d_context_gl *
                 GL_EXTCALL(glBindSampler(bind_idx, 0));
         }
     }
+
+    if (shader_type == WINED3D_SHADER_TYPE_PIXEL)
+        context_gl->ps_depth_map = depth_map;
 }
 
 static void wined3d_context_gl_bind_unordered_access_views(struct wined3d_context_gl *context_gl,
