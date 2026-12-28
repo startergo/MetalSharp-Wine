@@ -31,14 +31,14 @@ jobs:
         run: |
           sw_vers; uname -m; csrutil status || true; ls -d /Applications/Xcode*.app
           clang -arch arm64 -mmacosx-version-min=15.0 tests/host/low4g.c -o low4g
-          cat > ent.plist <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict><key>com.apple.developer.cross-architecture-support</key><true/></dict></plist>
-          PLIST
-          echo "== without the entitlement"; ./low4g || echo "exit status $?"
-          codesign -f -s - --entitlements ent.plist low4g
-          echo "== ad-hoc signed with the entitlement"; ./low4g || echo "exit status $?"
+          echo "== without an entitlement"; ./low4g || echo "exit status $?"
+          # the second is the variant for free developer accounts
+          for e in cross-architecture-support cross-architecture-support-unmanaged; do
+            rm -f ent.plist; plutil -create xml1 ent.plist
+            /usr/libexec/PlistBuddy -c "Add :com.apple.developer.$e bool true" ent.plist
+            codesign -f -s - --entitlements ent.plist low4g
+            echo "== ad-hoc signed with $e"; ./low4g || echo "exit status $?"
+          done
 
   build:
     name: Build and smoke test
