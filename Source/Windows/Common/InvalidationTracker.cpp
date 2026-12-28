@@ -41,6 +41,12 @@ static bool ProtIsReadable(ULONG Prot) {
                   PAGE_EXECUTE_WRITECOPY)) != 0;
 }
 
+static bool IsImageMemory(uint64_t Address) {
+  MEMORY_BASIC_INFORMATION Info;
+  return !NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) &&
+         Info.Type == MEM_IMAGE;
+}
+
 static bool ProtIsWritable(ULONG Prot) {
   return (Prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
 }
@@ -56,17 +62,17 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
 
     const bool HasExec = ProtHasExec(Prot);
     const bool EffectiveExec = HasExec || (DEPDisabled && ProtIsReadable(Prot));
-    /* Write-trap only explicitly executable pages. With DEP disabled every readable
-     * protect is "effective exec": a packer's per-byte unprotect would insert the
-     * page as an SMC interval, the recompiled stub re-traps it read-only, and the
-     * retried store faults again - an unbreakable loop (observed 3874 iterations).
-     * DEP-promoted pages stay execute-tracked and are still invalidated on every
-     * protection change, so self-modifying code that goes through VirtualProtect
-     * keeps working; only the write-trap is limited to real exec protections. */
-    const bool EffectiveRWX = HasExec && ProtIsWritable(Prot);
+    const bool EffectiveRWX = EffectiveExec && ProtIsWritable(Prot);
 
     if (EffectiveExec) {
       XIntervals.Insert(ProtInterval);
+      if (HasExec) {
+        DEPPromotedIntervals.Remove(ProtInterval);
+        ResetValidatedLocked(ProtInterval);
+      } else if (!IsImageMemory(AlignedBase)) {
+        TrackPromotedDataLocked(ProtInterval, EffectiveRWX);
+        return true;
+      }
       if (EffectiveRWX) {
         LogMan::Msg::DFmt("Add SMC interval: {:X} - {:X}", AlignedBase, AlignedBase + AlignedSize);
         RWXIntervals.Insert(ProtInterval);
@@ -78,9 +84,8 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
     } else if (XIntervals.Intersect(ProtInterval)) {
       XIntervals.Remove(ProtInterval);
       RWXIntervals.Remove(ProtInterval);
-      if (DEPDisabled) {
-        DEPPromotedIntervals.Remove(ProtInterval);
-      }
+      DEPPromotedIntervals.Remove(ProtInterval);
+      ResetValidatedLocked(ProtInterval);
       return true;
     }
 
@@ -91,6 +96,24 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
     // IntervalsLock cannot be held during invalidation
     InvalidateIntervalInternal(AlignedBase, AlignedSize);
   }
+}
+
+void InvalidationTracker::TrackPromotedDataLocked(FEXCore::IntervalList<uint64_t>::Interval Interval, bool Writable) {
+  // Heap, stack and other data memory that only runs because DEP is off mixes code with the data it works on (a copy
+  // protection's stub, for one). Write-protecting it would fault on nearly every store, and make system calls that
+  // write to it fail, so leave it writable and check the code's bytes as it runs instead.
+  DEPPromotedIntervals.Insert(Interval);
+  RWXIntervals.Remove(Interval);
+  if (Writable) {
+    ValidatedIntervals.Insert(Interval);
+  } else {
+    ValidatedIntervals.Remove(Interval);
+  }
+}
+
+void InvalidationTracker::ResetValidatedLocked(FEXCore::IntervalList<uint64_t>::Interval Interval) {
+  ValidatedIntervals.Remove(Interval);
+  std::erase_if(PromotedWriteFaults, [&](const auto& Page) { return Page.first >= Interval.Offset && Page.first < Interval.End; });
 }
 
 void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
@@ -119,10 +142,14 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
         FEXCore::IntervalList<uint64_t>::Interval ProtInterval {AlignedBase, AlignedBase + AlignedSize};
 
         XIntervals.Insert(ProtInterval);
-        if (ProtIsWritable(Info.Protect)) {
-          RWXIntervals.Insert(ProtInterval);
+        if (Info.Type != MEM_IMAGE) {
+          TrackPromotedDataLocked(ProtInterval, ProtIsWritable(Info.Protect));
+        } else {
+          if (ProtIsWritable(Info.Protect)) {
+            RWXIntervals.Insert(ProtInterval);
+          }
+          DEPPromotedIntervals.Insert(ProtInterval);
         }
-        DEPPromotedIntervals.Insert(ProtInterval);
       }
 
       Address = BaseAddress + Info.RegionSize;
@@ -133,6 +160,8 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
       RWXIntervals.Remove(Interval);
     }
     DEPPromotedIntervals.Clear();
+    ValidatedIntervals.Clear();
+    PromotedWriteFaults.clear();
   }
 
   // Invalidate all cached code: previously-compiled blocks may contain NoExec stubs for addresses
@@ -198,6 +227,8 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
     std::unique_lock Lock(IntervalsLock);
     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+    DEPPromotedIntervals.Remove({SectionBase, SectionBase + SectionSize});
+    ResetValidatedLocked({SectionBase, SectionBase + SectionSize});
   }
 
   return {SectionBase, SectionSize};
@@ -228,10 +259,19 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
     std::unique_lock Lock(IntervalsLock);
     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+    DEPPromotedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+    ResetValidatedLocked({AlignedBase, AlignedBase + AlignedSize});
   }
 }
 
 void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size) {
+  {
+    std::shared_lock Lock(IntervalsLock);
+    if (ValidatedIntervals.Query(Address).Enclosed) {
+      // Code here is checked as it runs, writes to it aren't trapped.
+      return;
+    }
+  }
   ProtectRWXIntervalsInternal(Address, Size, false);
 }
 
@@ -256,11 +296,28 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
       void* TmpAddress = reinterpret_cast<void*>(FaultAddress);
       SIZE_T TmpSize = 1;
       NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, UntrapProt, &TmpProt);
+
+      CountPromotedWriteFault(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK);
     }
     DetectMonoBackpatcherBlock(Thread, HostPc);
     return true;
   }
   return false;
+}
+
+void InvalidationTracker::CountPromotedWriteFault(uint64_t Page) {
+  // An image page that only runs because DEP is off can hold code next to data that is written all the time. Trapping
+  // each write and translating the code again after it makes next to no progress, so check the code as it runs instead.
+  static constexpr uint32_t MaxWriteFaults = 32;
+
+  std::unique_lock Lock(IntervalsLock);
+  if (!DEPDisabled || !DEPPromotedIntervals.Query(Page).Enclosed) {
+    return;
+  }
+  if (++PromotedWriteFaults[Page] >= MaxWriteFaults) {
+    LogMan::Msg::DFmt("Checking code instead of trapping writes: {:X}", Page);
+    ValidatedIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
+  }
 }
 
 bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size) {
@@ -289,6 +346,22 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
     Info = {XResult.Interval.Offset, XResult.Interval.End - XResult.Interval.Offset, false};
   }
 
+  if (!ValidatedIntervals.Empty() && !SMCDetectionDisabled) {
+    const auto ValidatedResult = ValidatedIntervals.Query(Address);
+    if (ValidatedResult.Enclosed) {
+      Info = {ValidatedResult.Interval.Offset, ValidatedResult.Interval.End - ValidatedResult.Interval.Offset, false, true};
+    } else {
+      // Keep the range clear of the checked ones on either side.
+      const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
+      auto End = Info.Base + Info.Size;
+      if (ValidatedResult.Size) {
+        End = std::min(End, ValidatedResult.Interval.Offset);
+      }
+      Info.Base = std::max(Info.Base, Page);
+      Info.Size = End - Info.Base;
+    }
+  }
+
   // Code in a view of a data section that has another view mapped: check its bytes as it runs, and keep the range
   // to the view so code outside it isn't checked.
   for (const auto& View : SectionViews) {
@@ -306,7 +379,7 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint
     const auto End = std::min(Info.Base + Info.Size, View.Base + View.Size);
     Info.Base = Base;
     Info.Size = End - Base;
-    Info.Validate = Shared;
+    Info.Validate |= Shared;
     return Info;
   }
   // Keep a range that starts before a view from running into it unchecked.

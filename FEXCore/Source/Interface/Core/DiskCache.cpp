@@ -589,6 +589,11 @@ namespace DiskCache {
     if (RangeInfo.Size == 0 || RangeInfo.Base > GuestRIP) {
       return std::nullopt;
     }
+    if (RangeInfo.Validate) {
+      // MetalSharp: this code is expected to change and has to check itself as it runs: neither load nor store it.
+      GuestCodeKey.reset();
+      return std::nullopt;
+    }
     uint64_t Available = RangeInfo.Base + RangeInfo.Size - GuestRIP;
 
     uint64_t LookupKey =
@@ -763,6 +768,10 @@ namespace DiskCache {
       uint64_t LastPage = (Entry.GuestExtents[i] + GuestRIP + Entry.GuestExtents[i + 1] - 1) & Utils::FEX_PAGE_MASK;
       for (uint64_t Page = FirstPage; Page <= LastPage; Page += Utils::FEX_PAGE_SIZE) {
         if (GuestPages.size() == 0 || Page != GuestPages.back()) {
+          if (CTX->SyscallHandler->QueryGuestExecutableRange(Thread, Page).Validate) {
+            // MetalSharp: the cached code doesn't check itself.
+            return std::nullopt;
+          }
           GuestPages.push_back(Page);
         }
       }

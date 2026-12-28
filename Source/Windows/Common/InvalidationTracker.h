@@ -62,6 +62,14 @@ private:
   // and any code in the range will be invalidated before protection as RWX, otherwise protects as RX if false.
   bool ProtectRWXIntervalsInternal(uint64_t Address, uint64_t Size, bool ForWriteLocked);
 
+  // For memory that is only executable because DEP is off, outside images. NOTE: Must be called with IntervalsLock held.
+  void TrackPromotedDataLocked(FEXCore::IntervalList<uint64_t>::Interval Interval, bool Writable);
+  // NOTE: Must be called with IntervalsLock held.
+  void ResetValidatedLocked(FEXCore::IntervalList<uint64_t>::Interval Interval);
+  // Stops trapping writes to a DEP-promoted page that is written too often. NOTE: CodeInvalidationMutex must be locked,
+  // with the page's code invalidated.
+  void CountPromotedWriteFault(uint64_t Page);
+
   // Returns the correct protection for trapping (removing write) or untrapping (restoring write) an RWX interval.
   // For DEP-promoted regions (originally non-exec), uses PAGE_READONLY/PAGE_READWRITE instead of PAGE_EXECUTE_READ/PAGE_EXECUTE_READWRITE.
   // NOTE: Must be called with IntervalsLock held.
@@ -76,6 +84,9 @@ private:
   bool SMCDetectionDisabled {false};                    // Protected by IntervalsLock
   bool DEPDisabled {false};                             // Protected by IntervalsLock
   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
+  // DEP-promoted memory that stays writable: its code is checked against its bytes before each instruction.
+  FEXCore::IntervalList<uint64_t> ValidatedIntervals;         // Protected by IntervalsLock
+  std::unordered_map<uint64_t, uint32_t> PromotedWriteFaults; // By page, protected by IntervalsLock
 
   struct SectionView {
     uint64_t Base;
