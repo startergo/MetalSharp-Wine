@@ -115,6 +115,11 @@ jobs:
         if: ${{ !cancelled() && steps.built.outcome == 'success' }}
         run: zsh scripts/build-wine.sh || { tail -40 logs/wine-configure.log; tail -80 logs/wine-make.log logs/wine-install.log; exit 1; }
 
+      # Files that wine.inf copies into every prefix: rundll32 retries a missing one forever
+      - name: Fonts, Mono, Gecko and shader compilers
+        run: |
+          for s in fetch-fonts fetch-addons stage-shader-compilers; do zsh scripts/$s.sh > logs/$s.log 2>&1 || { tail -20 logs/$s.log; exit 1; }; done
+
       - name: Test programs
         run: zsh scripts/build-tests.sh hello trapfault  # the others need extra libraries and SDKs
 
