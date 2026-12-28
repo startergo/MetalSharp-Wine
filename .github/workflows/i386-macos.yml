@@ -41,8 +41,11 @@ jobs:
             -DTUNE_ARCH=generic -DTUNE_CPU=none -DRANGES_NATIVE=OFF
           ninja -C build wow64fex
           aarch64-w64-mingw32-strip -o libwow64fex.dll build/Bin/libwow64fex.dll
-          sha256sum libwow64fex.dll
+          i686-w64-mingw32-gcc -Wall -O1 tests/src/smc.c -o smc-i686.exe
+          sha256sum libwow64fex.dll smc-i686.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: wow64fex-debug
-          path: libwow64fex.dll
+          name: wow64fex-invalid-fix
+          path: |
+            libwow64fex.dll
+            smc-i686.exe

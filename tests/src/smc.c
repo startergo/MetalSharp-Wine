@@ -1,7 +1,7 @@
 /* archs: i686 */
 /* Programs that run without DEP execute code in memory that isn't marked executable, and copy protections
  * (AquaMark3's, for one) rewrite such code all the time without telling anyone. Every rewrite must take effect on the
- * next run. Exit status 0 when all do. */
+ * next run, and an instruction that isn't valid must raise its exception there too. Exit status 0 when all do. */
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -35,6 +35,55 @@ static void put_jmp( BYTE *p, BYTE *target )
     p[0] = 0xe9; memcpy( p + 1, &rel, 4 );
 }
 
+static DWORD raised_code;
+static BYTE *raised_eip, *resume_eip;
+
+static LONG CALLBACK exception_handler( EXCEPTION_POINTERS *ptrs )
+{
+    if (!resume_eip) return EXCEPTION_CONTINUE_SEARCH;
+    raised_code = ptrs->ExceptionRecord->ExceptionCode;
+    raised_eip = (BYTE *)(ULONG_PTR)ptrs->ContextRecord->Eip;
+    ptrs->ContextRecord->Eip = (ULONG_PTR)resume_eip;
+    resume_eip = NULL;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+/* an instruction that isn't valid must raise the exception, whatever is around it */
+static void test_invalid( const char *mem, const char *name, BYTE *code, const BYTE *invalid, int size, int prefix )
+{
+    int i, got = 0;
+
+    for (i = 0; i < 20; i++)
+    {
+        memset( code, 0x90, 16 );
+        memcpy( code + prefix, invalid, size );
+        put_mov_ret( code + 16, i );
+        raised_code = 0;
+        raised_eip = NULL;
+        resume_eip = code + 16;
+        if (((func)code)() != i || raised_code != EXCEPTION_ILLEGAL_INSTRUCTION || raised_eip != code + prefix) break;
+        got++;
+
+        /* and none once it is valid */
+        memset( code + prefix, 0x90, size );
+        raised_code = 0;
+        resume_eip = code + 16;
+        if (((func)code)() != i || raised_code) break;
+        got++;
+    }
+    resume_eip = NULL;
+    check( mem, name, got == 40, got, 40 );
+}
+
+static DWORD CALLBACK watchdog( void *arg )
+{
+    Sleep( 60000 );
+    printf( "FAILED: stuck for a minute\n" );
+    fflush( stdout );
+    TerminateProcess( GetCurrentProcess(), 2 );
+    return 0;
+}
+
 static void test_memory( const char *mem, BYTE *page, DWORD prot )
 {
     int i, got, expected;
@@ -48,6 +97,8 @@ static void test_memory( const char *mem, BYTE *page, DWORD prot )
         0xb8,0,0,0,0,                   /* mov $0,%eax */
         0xc3                            /* ret */
     };
+    static const BYTE lea_reg[] = { 0x8d,0xc0 };       /* lea %eax,%eax, used by AquaMark3's protection */
+    static const BYTE ud2[] = { 0x0f,0x0b };
     static const BYTE counter[] =
     {
         0x8b,0x4c,0x24,0x04,            /* mov 4(%esp),%ecx */
@@ -110,6 +161,10 @@ static void test_memory( const char *mem, BYTE *page, DWORD prot )
         got = ((func)page)();
     }
     check( mem, "rewritten after protect", got == expected, got, expected );
+
+    test_invalid( mem, "invalid lea", page + 0x400, lea_reg, sizeof(lea_reg), 0 );
+    test_invalid( mem, "invalid lea after nops", page + 0x440, lea_reg, sizeof(lea_reg), 3 );
+    test_invalid( mem, "ud2", page + 0x480, ud2, sizeof(ud2), 0 );
 }
 
 int main(void)
@@ -120,6 +175,9 @@ int main(void)
     BYTE stack[8192];
     BYTE *mem;
     LONG status;
+
+    CloseHandle( CreateThread( NULL, 0, watchdog, NULL, 0, NULL ));
+    AddVectoredExceptionHandler( 1, exception_handler );
 
     mem = VirtualAlloc( NULL, 8192, MEM_COMMIT, PAGE_EXECUTE_READWRITE );
     test_memory( "RWX, DEP on", mem, PAGE_EXECUTE_READWRITE );
