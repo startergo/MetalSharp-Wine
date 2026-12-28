@@ -835,6 +835,11 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
       return NormalOp(LocalInfo, Op, options);
     }
   } else if (Info->Type == FEXCore::X86Tables::TYPE_GROUP_EVEX) {
+    if (!BlockInfo.Is64BitMode) {
+      // BOUND with a memory operand. The register form is the EVEX prefix, which NormalOp rejects as invalid.
+      return NormalOp(&Info->OpcodeDispatcher.Indirect[0], Op);
+    }
+
     FEXCORE_TELEMETRY_SET(TYPE_USES_EVEX_OPS, 1);
     // EVEX unsupported
     return DecodedBlockStatus::INVALID_INST;
