@@ -58,6 +58,12 @@ static bool IsInlineSMCCheckSection(const IMAGE_SECTION_HEADER& Section) {
   return Name == ".themida";
 }
 
+static bool IsImageMemory(uint64_t Address) {
+  MEMORY_BASIC_INFORMATION Info;
+  return !NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) &&
+         Info.Type == MEM_IMAGE;
+}
+
 bool InvalidationTracker::InsertIfExecutableLocked(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot) {
   const bool HasExec = ProtHasExec(Prot);
   const bool EffectiveExec = HasExec || (DEPDisabled && ProtIsReadable(Prot));
@@ -76,9 +82,18 @@ bool InvalidationTracker::InsertIfExecutableLocked(FEXCore::IntervalList<uint64_
   }
   if (DEPDisabled && !HasExec) {
     DEPPromotedIntervals.Insert(ProtInterval);
+    if (EffectiveRWX && !IsImageMemory(ProtInterval.Offset)) {
+      // Heap, stack and other data memory that only runs because DEP is off mixes code with the data it works on (a copy
+      // protection's stub, for one). Write-protecting it would fault on nearly every store, and make system calls that
+      // write to it fail, so leave it writable and check the code inline.
+      InlineSMCIntervals.Insert(ProtInterval);
+    }
   }
   else {
     // Asked for execute outright: trapping it for writes has to keep execute.
+    if (DEPPromotedIntervals.Intersect(ProtInterval)) {
+      InlineSMCIntervals.Remove(ProtInterval);
+    }
     DEPPromotedIntervals.Remove(ProtInterval);
   }
   return true;
@@ -141,6 +156,9 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
         XIntervals.Insert(ProtInterval);
         if (ProtIsWritable(Info.Protect)) {
           RWXIntervals.Insert(ProtInterval);
+          if (Info.Type != MEM_IMAGE) {
+            InlineSMCIntervals.Insert(ProtInterval);
+          }
         }
         DEPPromotedIntervals.Insert(ProtInterval);
       }
@@ -151,8 +169,10 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
     for (const auto& Interval : DEPPromotedIntervals) {
       XIntervals.Remove(Interval);
       RWXIntervals.Remove(Interval);
+      InlineSMCIntervals.Remove(Interval);
     }
     DEPPromotedIntervals.Clear();
+    PromotedWriteFaults.clear();
   }
 
   // Invalidate all cached code: previously-compiled blocks may contain NoExec stubs for addresses
@@ -394,11 +414,29 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
       void* TmpAddress = reinterpret_cast<void*>(FaultAddress);
       SIZE_T TmpSize = 1;
       NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, UntrapProt, &TmpProt);
+
+      CountPromotedWriteFault(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK);
     }
     DetectMonoBackpatcherBlock(Thread, HostPc);
     return true;
   }
   return false;
+}
+
+void InvalidationTracker::CountPromotedWriteFault(uint64_t Page) {
+  // An image page that only runs because DEP is off can hold code next to data that is written all the time. Trapping
+  // each write and translating the code again after it makes next to no progress, so check the code inline instead.
+  static constexpr uint32_t MaxWriteFaults = 32;
+
+  std::unique_lock Lock(IntervalsLock);
+  if (!DEPDisabled || !DEPPromotedIntervals.Query(Page).Enclosed) {
+    return;
+  }
+  if (++PromotedWriteFaults[Page] >= MaxWriteFaults) {
+    LogMan::Msg::DFmt("Checking code inline instead of trapping writes: {:X}", Page);
+    InlineSMCIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
+    PromotedWriteFaults.erase(Page);
+  }
 }
 
 bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size) {

@@ -80,6 +80,10 @@ private:
   // and any code in the range will be invalidated before protection as RWX, otherwise protects as RX if false.
   bool ProtectRWXIntervalsInternal(uint64_t Address, uint64_t Size, bool ForWriteLocked);
 
+  // Stops trapping writes to a DEP-promoted page that is written too often. NOTE: CodeInvalidationMutex must be locked,
+  // with the page's code invalidated.
+  void CountPromotedWriteFault(uint64_t Page);
+
   // Returns the correct protection for trapping (removing write) or untrapping (restoring write) an RWX interval.
   // For DEP-promoted regions (originally non-exec), uses PAGE_READONLY/PAGE_READWRITE instead of PAGE_EXECUTE_READ/PAGE_EXECUTE_READWRITE.
   // NOTE: Must be called with IntervalsLock held.
@@ -100,6 +104,7 @@ private:
   bool SMCDetectionDisabled {false};                    // Protected by IntervalsLock
   bool DEPDisabled {false};                             // Protected by IntervalsLock
   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
+  std::unordered_map<uint64_t, uint32_t> PromotedWriteFaults; // By page, protected by IntervalsLock
   // The sections in-flight NtUnmapViewOfSection calls remove, by the thread unmapping each: ARM64EC doesn't serialise
   // unmaps, so two threads may each be between InvalidateContainingSection and EndSectionUnmap. Protected by IntervalsLock
   std::unordered_map<DWORD, FEXCore::IntervalList<uint64_t>::Interval> UnmappingSections;
