@@ -1,6 +1,6 @@
-name: FEX debug build
+name: ntdll debug build
 
-# Temporary: builds only libwow64fex.dll from the pinned FEX.
+# Temporary: builds only ntdll.so from the pinned Wine.
 on:
   push:
     branches: [wine-32bit-debug]
@@ -12,40 +12,34 @@ env:
   LLVM_MINGW: "20261020"
 
 jobs:
-  fex:
-    runs-on: ubuntu-24.04
+  ntdll:
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Tools
+      - name: Tools and sources
         run: |
-          pip install --break-system-packages cmake ninja
-          mkdir -p toolchain shims
-          curl -fsSL --retry 3 https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz | tar -xJ -C toolchain
-          for t in "$PWD"/toolchain/*/bin/*-w64-mingw32-*; do ln -s "$t" shims/; done
-      - name: Sources
+          brew install --quiet pkgconf bison flex gettext || true
+          mkdir -p logs deps toolchain
+          curl -fsSL --retry 3 https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/llvm-mingw-$LLVM_MINGW-ucrt-macos-universal.tar.xz | tar -xJ -C toolchain &
+          git init -q src/wine
+          git -C src/wine fetch -q --depth 1 https://github.com/${{ github.repository }}.git $(git ls-tree HEAD src/wine | awk '{print $3}')
+          git -C src/wine checkout -q FETCH_HEAD
+          wait
+      - name: ntdll.so
+        shell: zsh {0}
         run: |
-          pin=$(git ls-tree HEAD src/FEX | awk '{print $3}')
-          git init -q src/FEX
-          git -C src/FEX fetch -q --depth 1 https://github.com/${{ github.repository }}.git $pin
-          git -C src/FEX checkout -q FETCH_HEAD
-          git -C src/FEX submodule update --init --recursive --depth 1
-      - name: FEX
-        run: |
-          export PATH=$HOME/.local/bin:$PWD/shims:$PATH
-          cmake -S src/FEX -B build -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE=$PWD/src/FEX/Data/CMake/toolchain_mingw.cmake -DMINGW_TRIPLE=aarch64-w64-mingw32 \
-            -DCMAKE_BUILD_TYPE=Release -DENABLE_LTO=FALSE -DENABLE_CCACHE=FALSE \
-            -DBUILD_TESTING=FALSE -DBUILD_FEXCONFIG=FALSE -DENABLE_JEMALLOC_GLIBC_ALLOC=FALSE \
-            -DENABLE_OFFLINE_TELEMETRY=FALSE -DFMT_MODULE=OFF -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
-            -DTUNE_ARCH=generic -DTUNE_CPU=none -DRANGES_NATIVE=OFF
-          ninja -C build wow64fex
-          aarch64-w64-mingw32-strip -o libwow64fex.dll build/Bin/libwow64fex.dll
-          i686-w64-mingw32-gcc -Wall -O1 tests/src/smc.c -o smc-i686.exe
-          sha256sum libwow64fex.dll smc-i686.exe
+          set -e
+          source scripts/env.sh
+          cd src/wine
+          ./configure --prefix=$ROOT/install --enable-archs=aarch64,i386 --with-mingw=llvm-mingw \
+            --without-x --without-wayland --without-freetype --without-gnutls --without-gstreamer --without-ffmpeg \
+            --without-sdl --without-vulkan --without-gettextpo > $ROOT/logs/configure.log 2>&1 || { tail -40 $ROOT/logs/configure.log; exit 1 }
+          make -j$(sysctl -n hw.ncpu) dlls/ntdll/ntdll.so > $ROOT/logs/make.log 2>&1 || { tail -60 $ROOT/logs/make.log; exit 1 }
+          mkdir $ROOT/out; cp dlls/ntdll/ntdll.so $ROOT/out/
+          for a in i686 x86_64 aarch64; do $a-w64-mingw32-gcc -Wall -O1 $ROOT/tests/src/stackout.c -o $ROOT/out/stackout-$a.exe; done
+          otool -L $ROOT/out/ntdll.so; shasum -a 256 $ROOT/out/*
       - uses: actions/upload-artifact@v4
         with:
-          name: wow64fex-exit-log
-          path: |
-            libwow64fex.dll
-            smc-i686.exe
+          name: ntdll-stack-fix
+          path: out
