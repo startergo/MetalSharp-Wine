@@ -116,7 +116,7 @@ jobs:
         run: zsh scripts/build-wine.sh || { tail -40 logs/wine-configure.log; tail -80 logs/wine-make.log logs/wine-install.log; exit 1; }
 
       - name: Test programs
-        run: zsh scripts/build-tests.sh
+        run: zsh scripts/build-tests.sh hello trapfault  # the others need extra libraries and SDKs
 
       # Unsigned Wine: aarch64 and x86_64 must run. i386 needs the entitlement, so its result is recorded only.
       - name: Smoke test
