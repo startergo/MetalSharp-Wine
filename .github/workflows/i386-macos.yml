@@ -1,99 +1,28 @@
-name: i386 on macOS
-
-# Builds the arm64 Wine and FEX from the pinned sources and runs the smoke tests, i386 included.
-# The probe job records whether a runner gives a process the low 4GB that i386 code needs.
+name: jit probe
 on:
   push:
-    branches: [macos26-fex-debug]
-  workflow_dispatch:
-
+    branches: [macos26-jitprobe]
 permissions:
   contents: read
-  actions: read
-
-concurrency:
-  group: i386-macos-${{ github.sha }}
-  cancel-in-progress: true
-
-env:
-  LLVM_MINGW: "20261020"
-
 jobs:
-  build:
-    name: Build and smoke test
-    runs-on: macos-26
-    timeout-minutes: 350
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-
-      - name: Tools
-        run: |
-          brew install --quiet meson ninja pkgconf autoconf automake libtool bison flex nasm gettext gperf coreutils || true
-          for t in cmake meson ninja pkgconf nasm timeout; do command -v $t || { echo "missing $t"; exit 1; }; done
-          mkdir -p logs deps toolchain downloads
-          xcodebuild -version; xcrun --show-sdk-version; sysctl -n hw.ncpu hw.memsize
-
-      # The pins are commits of this repository's own source branches, so fetch them from here and not
-      # from .gitmodules' upstream URLs
-      - name: Sources
-        run: |
-          self=https://github.com/${{ github.repository }}.git
-          for s in FEX; do
-            pin=$(git ls-tree HEAD src/$s | awk '{print $3}')
-            git init -q src/$s
-            git -C src/$s fetch -q --depth 1 $self $pin
-            git -C src/$s checkout -q FETCH_HEAD
+      - run: |
+          clang -arch arm64 -O1 -Wall tests/host/jitprot.c -o jitprot
+          echo "=== linker-signed"; ./jitprot || echo "exit $?"
+          plist() { echo '<?xml version="1.0"?><plist version="1.0"><dict>'; for k; do echo "<key>com.apple.security.cs.$k</key><true/>"; done; echo '</dict></plist>'; }
+          plist allow-jit allow-unsigned-executable-memory > a.plist
+          plist allow-jit allow-unsigned-executable-memory disable-executable-page-protection > b.plist
+          for e in a b; do
+            cp jitprot jp-$e; codesign -f -s - -o runtime --entitlements $e.plist jp-$e
+            echo "=== hardened, $e"; ./jp-$e || echo "exit $?"
+            cp jitprot jq-$e; codesign -f -s - --entitlements $e.plist jq-$e
+            echo "=== not hardened, $e"; ./jq-$e || echo "exit $?"
           done
-          git -C src/FEX submodule update --init --recursive --depth 1
-
-      - name: Restore toolchain
-        id: toolchain
-        uses: actions/cache/restore@v4
-        with:
-          path: toolchain
-          key: toolchain-${{ env.LLVM_MINGW }}-${{ hashFiles('scripts/build-arm64ec-runtimes.sh', 'scripts/env.sh') }}
-      - name: Toolchain with ARM64X runtimes
-        if: steps.toolchain.outputs.cache-hit != 'true'
-        run: |
-          curl -fsSL --retry 3 https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/llvm-mingw-$LLVM_MINGW-ucrt-macos-universal.tar.xz | tar -xJ -C toolchain
-          git clone -q --depth 1 --branch $LLVM_MINGW https://github.com/mstorsjo/llvm-mingw.git src/llvm-mingw
-          (cd src/llvm-mingw && CHECKOUT_ONLY=1 ./build-llvm.sh)
-          zsh scripts/build-arm64ec-runtimes.sh > logs/arm64ec-runtimes.log 2>&1 || { tail -60 logs/arm64ec-runtimes.log; exit 1; }
-      - name: Save toolchain
-        if: steps.toolchain.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: toolchain
-          key: ${{ steps.toolchain.outputs.cache-primary-key }}
-
-      # The Wine that run 52225545150 built from the same pin
-      - uses: actions/download-artifact@v4
-        with:
-          name: wine-arm64-dev
-          run-id: 52225545150
-          github-token: ${{ github.token }}
-      - run: tar -xJf wine-arm64-dev.tar.xz; rm wine-arm64-dev.tar.xz; ls install install/lib/wine; du -sh install deps/prefix
-
-      - name: FEX
-        run: zsh scripts/build-fex.sh || { tail -60 logs/fex-*.log; exit 1; }
-
-      - name: Test programs
-        run: zsh scripts/build-tests.sh || echo '@@ tests failed'; ls tests/bin | grep -c exe
-
-      # Unsigned Wine: aarch64 and x86_64 must run. i386 needs the entitlement, so its result is recorded only.
-      - name: Smoke test
-        run: |
-          export WINEPREFIX=$PWD/prefixes/smoke WINEDEBUG=err+all
-          mkdir -p prefixes
-          timeout 600 install/bin/wine wineboot -i > logs/smoke-wineboot.log 2>&1 || echo "wineboot: exit status $?"
-          fail=0
-          for a in aarch64 x86_64 i686; do
-            rc=0; timeout 120 install/bin/wine tests/bin/hello-$a.exe > logs/smoke-hello-$a.log 2>&1 || rc=$?
-            echo "== hello-$a: exit status $rc"; tail -20 logs/smoke-hello-$a.log
-            [[ $rc -eq 0 || $a == i686 ]] || fail=1
-          done
-          install/bin/wineserver -k || true
-          exit $fail
-
-      - if: always()
-        run: for f in logs/smoke-*; do echo "@@ $f"; head -c 6000 $f; done
