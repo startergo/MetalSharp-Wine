@@ -1,0 +1,167 @@
+From be5e6130c9066e7ca9254fc26d4bf3ddd6758900 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:45:30 +0000
+Subject: [PATCH 155/155] Windows: Check code in data memory inline when it only runs
+ because DEP is off
+
+With DEP disabled every readable page is executable, and the writable ones
+were write-trapped once code ran from them. Heap and stack memory mixes code
+with the data it works on: a stub that stores next to its own code faults on
+nearly every store, and system calls that write to a trapped page fail.
+
+Leave such memory writable and check its code inline, as .themida sections
+are. Image pages stay trapped, as the whole code of a packed program can be
+in a section without the execute flag, but one that takes 32 write faults is
+checked inline from then on.
+
+Don't use the disk cache for code that has to check itself: the cached
+translation has no checks.
+
+AquaMark3's protector rewrites the target of a jump in PAGE_READWRITE memory
+for each API call.
+---
+ FEXCore/Source/Interface/Core/DiskCache.cpp   | 10 +++++
+ Source/Windows/Common/InvalidationTracker.cpp | 38 +++++++++++++++++++
+ Source/Windows/Common/InvalidationTracker.h   |  5 +++
+ 3 files changed, 53 insertions(+)
+
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+index ecffb30..1b20a7c 100644
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -641,6 +641,11 @@ namespace DiskCache {
+     if (RangeInfo.Size == 0 || RangeInfo.Base > GuestRIP) {
+       return std::nullopt;
+     }
++    if (RangeInfo.Validate || RangeInfo.NeedsInlineSMCChecks) {
++      // MetalSharp: this code is expected to change and has to check itself as it runs: neither load nor store it.
++      GuestCodeKey.reset();
++      return std::nullopt;
++    }
+     uint64_t Available = RangeInfo.Base + RangeInfo.Size - GuestRIP;
+ 
+     uint64_t LookupKey =
+@@ -819,6 +824,11 @@ namespace DiskCache {
+       uint64_t LastPage = (Entry.GuestExtents[i] + GuestRIP + Entry.GuestExtents[i + 1] - 1) & Utils::FEX_PAGE_MASK;
+       for (uint64_t Page = FirstPage; Page <= LastPage; Page += Utils::FEX_PAGE_SIZE) {
+         if (GuestPages.size() == 0 || Page != GuestPages.back()) {
++          const auto PageInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, Page);
++          if (PageInfo.Validate || PageInfo.NeedsInlineSMCChecks) {
++            // MetalSharp: the cached code doesn't check itself.
++            return std::nullopt;
++          }
+           GuestPages.push_back(Page);
+         }
+       }
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 24d9552..85288cb 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -58,6 +58,12 @@ static bool IsInlineSMCCheckSection(const IMAGE_SECTION_HEADER& Section) {
+   return Name == ".themida";
+ }
+ 
++static bool IsImageMemory(uint64_t Address) {
++  MEMORY_BASIC_INFORMATION Info;
++  return !NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) &&
++         Info.Type == MEM_IMAGE;
++}
++
+ bool InvalidationTracker::InsertIfExecutableLocked(FEXCore::IntervalList<uint64_t>::Interval ProtInterval, ULONG Prot) {
+   const bool HasExec = ProtHasExec(Prot);
+   const bool EffectiveExec = HasExec || (DEPDisabled && ProtIsReadable(Prot));
+@@ -76,9 +82,18 @@ bool InvalidationTracker::InsertIfExecutableLocked(FEXCore::IntervalList<uint64_
+   }
+   if (DEPDisabled && !HasExec) {
+     DEPPromotedIntervals.Insert(ProtInterval);
++    if (EffectiveRWX && !IsImageMemory(ProtInterval.Offset)) {
++      // Heap, stack and other data memory that only runs because DEP is off mixes code with the data it works on (a copy
++      // protection's stub, for one). Write-protecting it would fault on nearly every store, and make system calls that
++      // write to it fail, so leave it writable and check the code inline.
++      InlineSMCIntervals.Insert(ProtInterval);
++    }
+   }
+   else {
+     // Asked for execute outright: trapping it for writes has to keep execute.
++    if (DEPPromotedIntervals.Intersect(ProtInterval)) {
++      InlineSMCIntervals.Remove(ProtInterval);
++    }
+     DEPPromotedIntervals.Remove(ProtInterval);
+   }
+   return true;
+@@ -141,6 +156,9 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
+         XIntervals.Insert(ProtInterval);
+         if (ProtIsWritable(Info.Protect)) {
+           RWXIntervals.Insert(ProtInterval);
++          if (Info.Type != MEM_IMAGE) {
++            InlineSMCIntervals.Insert(ProtInterval);
++          }
+         }
+         DEPPromotedIntervals.Insert(ProtInterval);
+       }
+@@ -151,8 +169,10 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
+     for (const auto& Interval : DEPPromotedIntervals) {
+       XIntervals.Remove(Interval);
+       RWXIntervals.Remove(Interval);
++      InlineSMCIntervals.Remove(Interval);
+     }
+     DEPPromotedIntervals.Clear();
++    PromotedWriteFaults.clear();
+   }
+ 
+   // Invalidate all cached code: previously-compiled blocks may contain NoExec stubs for addresses
+@@ -394,6 +414,8 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+       void* TmpAddress = reinterpret_cast<void*>(FaultAddress);
+       SIZE_T TmpSize = 1;
+       NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, UntrapProt, &TmpProt);
++
++      CountPromotedWriteFault(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK);
+     }
+     DetectMonoBackpatcherBlock(Thread, HostPc);
+     return true;
+@@ -401,6 +423,22 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+   return false;
+ }
+ 
++void InvalidationTracker::CountPromotedWriteFault(uint64_t Page) {
++  // An image page that only runs because DEP is off can hold code next to data that is written all the time. Trapping
++  // each write and translating the code again after it makes next to no progress, so check the code inline instead.
++  static constexpr uint32_t MaxWriteFaults = 32;
++
++  std::unique_lock Lock(IntervalsLock);
++  if (!DEPDisabled || !DEPPromotedIntervals.Query(Page).Enclosed) {
++    return;
++  }
++  if (++PromotedWriteFaults[Page] >= MaxWriteFaults) {
++    LogMan::Msg::DFmt("Checking code inline instead of trapping writes: {:X}", Page);
++    InlineSMCIntervals.Insert({Page, Page + FEXCore::Utils::FEX_PAGE_SIZE});
++    PromotedWriteFaults.erase(Page);
++  }
++}
++
+ bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size) {
+   return ProtectRWXIntervalsInternal(Address, Size, true);
+ }
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index caf7ccc..15503f8 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -80,6 +80,10 @@ private:
+   // and any code in the range will be invalidated before protection as RWX, otherwise protects as RX if false.
+   bool ProtectRWXIntervalsInternal(uint64_t Address, uint64_t Size, bool ForWriteLocked);
+ 
++  // Stops trapping writes to a DEP-promoted page that is written too often. NOTE: CodeInvalidationMutex must be locked,
++  // with the page's code invalidated.
++  void CountPromotedWriteFault(uint64_t Page);
++
+   // Returns the correct protection for trapping (removing write) or untrapping (restoring write) an RWX interval.
+   // For DEP-promoted regions (originally non-exec), uses PAGE_READONLY/PAGE_READWRITE instead of PAGE_EXECUTE_READ/PAGE_EXECUTE_READWRITE.
+   // NOTE: Must be called with IntervalsLock held.
+@@ -100,6 +104,7 @@ private:
+   bool SMCDetectionDisabled {false};                    // Protected by IntervalsLock
+   bool DEPDisabled {false};                             // Protected by IntervalsLock
+   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
++  std::unordered_map<uint64_t, uint32_t> PromotedWriteFaults; // By page, protected by IntervalsLock
+   // The sections in-flight NtUnmapViewOfSection calls remove, by the thread unmapping each: ARM64EC doesn't serialise
+   // unmaps, so two threads may each be between InvalidateContainingSection and EndSectionUnmap. Protected by IntervalsLock
+   std::unordered_map<DWORD, FEXCore::IntervalList<uint64_t>::Interval> UnmappingSections;
