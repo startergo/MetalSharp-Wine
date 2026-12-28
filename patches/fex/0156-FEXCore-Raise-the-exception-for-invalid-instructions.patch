@@ -1,0 +1,95 @@
+From 9dae2e62dfda2f9aaba8015103eadc60ce2e8788 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:39:02 +0000
+Subject: [PATCH 156/156] FEXCore: Raise the exception for invalid instructions in
+ checked code
+
+Code in memory whose writes can't be seen is checked before each
+instruction runs. An instruction that fails to decode has size 0, so its
+check covered no bytes: ValidateCode then compared whatever was in its
+temporary register with the CRC of nothing, usually found a "change", and
+compiled the same block again, for ever. The exception was never raised.
+
+Check the bytes the decoder read before it gave up instead, so that the
+block is also compiled again once the instruction is made valid. Skip the
+check if not even the first byte could be read.
+
+AquaMark3's protection runs "lea %eax,%eax" on purpose after the last scene
+of the benchmark and handles the exception itself. The screen stayed black
+instead of showing the results.
+---
+ FEXCore/Source/Interface/Core/Core.cpp     | 16 ++++++++++------
+ FEXCore/Source/Interface/Core/Frontend.cpp |  2 ++
+ FEXCore/Source/Interface/Core/Frontend.h   |  2 ++
+ 3 files changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 9af344a..f9ccc87 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -730,22 +730,26 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+         }
+ 
+-        if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
++        // MetalSharp: an instruction that failed to decode has no size. Check the bytes that made it fail: a check of no
++        // bytes compares garbage, and would compile the block again for ever instead of raising the exception. There is
++        // nothing to check if its first byte couldn't be read.
++        const uint8_t CheckSize = DecodedInfo->InstSize ? DecodedInfo->InstSize : Block.FailedInstSize;
++        if (CheckSize && (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection)) {
+           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
+           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
+ 
+           // If the code can't be read any more, the check is given a value it won't match and the block is translated again.
+           uint8_t ExistingCode[15] {}; // The longest x86 instruction
+-          LOGMAN_THROW_A_FMT(DecodedInfo->InstSize <= sizeof(ExistingCode), "Instruction too long");
+-          const bool Readable = GuestCodeRead::Read(ExistingCode, ExistingCodePtr, DecodedInfo->InstSize);
+-          auto Value = FEXCore::Utils::crc32(ExistingCode, DecodedInfo->InstSize);
++          LOGMAN_THROW_A_FMT(CheckSize <= sizeof(ExistingCode), "Instruction too long");
++          const bool Readable = GuestCodeRead::Read(ExistingCode, ExistingCodePtr, CheckSize);
++          auto Value = FEXCore::Utils::crc32(ExistingCode, CheckSize);
+           if (!Readable) {
+             Value = ~Value;
+           }
+           auto CRC = WantsDiskCachePatching ?
+-                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
++                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, CheckSize) :
+                        Thread->OpDispatcher->Constant(Value);
+-          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, DecodedInfo->InstSize);
++          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, CheckSize);
+ 
+           auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
+ 
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 1f18b26..bf892b8 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1732,6 +1732,7 @@ void Decoder::AddBranchTarget(uint64_t Target) {
+           .DecodedInstructions = BlockIt->DecodedInstructions + SplitIdx,
+           .BlockStatus = BlockIt->BlockStatus,
+           .ForceFullSMCDetection = BlockIt->ForceFullSMCDetection,
++          .FailedInstSize = BlockIt->FailedInstSize,
+         };
+ 
+         if (BlockIt->DataMasks.size()) {
+@@ -2076,6 +2077,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+ 
+       // Can not continue this block at all on invalid instruction
+       if (BlockIt->BlockStatus != DecodedBlockStatus::SUCCESS) [[unlikely]] {
++        BlockIt->FailedInstSize = InstructionSize;
+         if (!EntryBlock && BlockIt->BlockStatus != DecodedBlockStatus::BAD_RELOCATION) {
+           // In multiblock configurations, we can early terminate any non-entrypoint blocks with the expectation that this won't get hit.
+           // Improves compile-times.
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index bb411ea..a37019f 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -52,6 +52,8 @@ public:
+     DecodedBlockStatus BlockStatus;
+     bool IsEntryPoint {};
+     bool ForceFullSMCDetection {};
++    // MetalSharp: how many bytes were read of the instruction that failed to decode and ended the block; its InstSize is 0.
++    uint8_t FailedInstSize {};
+     fextl::vector<DataMask> DataMasks;
+   };
+ 
