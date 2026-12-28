@@ -520,8 +520,8 @@ public:
 
 /* Temporary: when one block is translated over and over, log its bytes, its memory and the registers. */
 static void LoopDump(uint64_t Entry) {
-  static thread_local uint64_t Last;
-  static thread_local unsigned Repeats;
+  static uint64_t Last;
+  static unsigned Repeats;
   if (Entry != Last) {
     Last = Entry;
     Repeats = 0;
