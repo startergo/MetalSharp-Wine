@@ -4,7 +4,7 @@ name: i386 on macOS
 # The probe job records whether a runner gives a process the low 4GB that i386 code needs.
 on:
   push:
-    branches: [macos26-i386-ci]
+    branches: [macos26-i386-ci, wine-32bit]
   workflow_dispatch:
 
 permissions:
