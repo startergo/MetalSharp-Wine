@@ -566,18 +566,24 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
     void *addr = ULongToPtr( *addr32 );
     SIZE_T size = *size32;
     BOOL is_current = RtlIsCurrentProcess( process );
+    ULONG prot = PAGE_NOACCESS;
     NTSTATUS status;
+
+    if (!old_prot) return STATUS_ACCESS_VIOLATION;
 
     if (!is_current) send_cross_process_notification( process, CrossProcessPreVirtualProtect,
                                                       addr, size, 2, new_prot, 0 );
     else if (pBTCpuNotifyMemoryProtect) pBTCpuNotifyMemoryProtect( addr, size, new_prot, FALSE, 0 );
 
-    status = NtProtectVirtualMemory( process, &addr, &size, new_prot, old_prot );
+    status = NtProtectVirtualMemory( process, &addr, &size, new_prot, &prot );
 
     if (!is_current) send_cross_process_notification( process, CrossProcessPostVirtualProtect,
                                                       addr, size, 2, new_prot, status );
     else if (pBTCpuNotifyMemoryProtect) pBTCpuNotifyMemoryProtect( addr, size, new_prot, TRUE, status );
 
+    /* Store the old protection here, not in the Unix library: old_prot can be in a page that the CPU backend
+     * write-protected because it also contains code, and only a fault from PE code reaches the backend. */
+    *old_prot = prot;
     if (!status)
     {
         put_addr( addr32, addr );
