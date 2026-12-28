@@ -1,0 +1,33 @@
+From 437a3b2f8d6ea67315ce0a2c11c5f87e7404c7ab Mon Sep 17 00:00:00 2001
+From: Marc-Aurel Zent <mzent@codeweavers.com>
+Date: Thu, 10 Dec 2026 22:09:59 +0100
+Subject: [PATCH 183/184] winemac: Fix layout selection in
+ macdrv_ActivateKeyboardLayout.
+
+Based on a patch by ryoske@live.com.
+
+(cherry picked from Wine commit d5fc2b8f63, in wine-12.0-rc3)
+
+Ported-from: wine-mavericks patch 0053 (context adapted to Wine 11.20)
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWX9zxqSUDLGw2zE6gWw7R
+---
+ dlls/winemac.drv/keyboard.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/winemac.drv/keyboard.c b/dlls/winemac.drv/keyboard.c
+index 1f90f91..e422a3a 100644
+--- a/dlls/winemac.drv/keyboard.c
++++ b/dlls/winemac.drv/keyboard.c
+@@ -1160,7 +1160,7 @@ BOOL macdrv_ActivateKeyboardLayout(HKL hkl, UINT flags)
+ 
+     LIST_FOR_EACH_ENTRY(layout, &layout_list, struct layout, entry)
+     {
+-        if (HIWORD(hkl) == layout->layout_id ? layout->layout_id : layout->lang)
++        if (HIWORD(hkl) == (layout->layout_id ? layout->layout_id : layout->lang))
+         {
+             if (!is_ime_hkl(hkl))
+             {
+-- 
+2.43.0
+
