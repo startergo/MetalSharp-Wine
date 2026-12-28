@@ -538,8 +538,8 @@ static void LoopDump(uint64_t Entry) {
     return;
   }
   const auto RegionEnd = reinterpret_cast<uint64_t>(Mbi.BaseAddress) + Mbi.RegionSize;
-  int Off = snprintf(B, sizeof(B), "FEXLOOP n=%u entry %llx tick %lu alloc %llx base %llx size %llx prot %lx allocprot %lx type %lx\n", Repeats,
-                     (unsigned long long)Entry, (unsigned long)GetTickCount(), (unsigned long long)(uintptr_t)Mbi.AllocationBase,
+  int Off = snprintf(B, sizeof(B), "FEXLOOP n=%u entry %llx alloc %llx base %llx size %llx prot %lx allocprot %lx type %lx\n", Repeats,
+                     (unsigned long long)Entry, (unsigned long long)(uintptr_t)Mbi.AllocationBase,
                      (unsigned long long)(uintptr_t)Mbi.BaseAddress, (unsigned long long)Mbi.RegionSize, (unsigned long)Mbi.Protect,
                      (unsigned long)Mbi.AllocationProtect, (unsigned long)Mbi.Type);
   auto Thread = GetTLS().ThreadState();
