@@ -4,11 +4,12 @@ name: i386 on macOS
 # The probe job records whether a runner gives a process the low 4GB that i386 code needs.
 on:
   push:
-    branches: [macos26-i386-ci]
+    branches: [macos26-fex-debug]
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: i386-macos-${{ github.sha }}
@@ -18,28 +19,6 @@ env:
   LLVM_MINGW: "20261020"
 
 jobs:
-  probe:
-    name: Low 4GB (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-26]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Probe
-        run: |
-          sw_vers; uname -m; csrutil status || true; ls -d /Applications/Xcode*.app
-          clang -arch arm64 -mmacosx-version-min=15.0 tests/host/low4g.c -o low4g
-          echo "== without an entitlement"; ./low4g || echo "exit status $?"
-          # the second is the variant for free developer accounts
-          for e in cross-architecture-support cross-architecture-support-unmanaged; do
-            rm -f ent.plist; plutil -create xml1 ent.plist
-            /usr/libexec/PlistBuddy -c "Add :com.apple.developer.$e bool true" ent.plist
-            codesign -f -s - --entitlements ent.plist low4g
-            echo "== ad-hoc signed with $e"; ./low4g || echo "exit status $?"
-          done
-
   build:
     name: Build and smoke test
     runs-on: macos-26
@@ -59,7 +38,7 @@ jobs:
       - name: Sources
         run: |
           self=https://github.com/${{ github.repository }}.git
-          for s in wine FEX; do
+          for s in FEX; do
             pin=$(git ls-tree HEAD src/$s | awk '{print $3}')
             git init -q src/$s
             git -C src/$s fetch -q --depth 1 $self $pin
@@ -87,36 +66,19 @@ jobs:
           path: toolchain
           key: ${{ steps.toolchain.outputs.cache-primary-key }}
 
-      - name: Restore dependencies
-        id: deps
-        uses: actions/cache/restore@v4
+      # The Wine that run 52225545150 built from the same pin
+      - uses: actions/download-artifact@v4
         with:
-          path: |
-            deps/prefix
-            deps/stamps
-          key: deps-${{ runner.os }}-${{ hashFiles('scripts/build-deps.sh', 'scripts/env.sh', 'scripts/config.site*') }}
-      - name: Dependencies
-        id: built
-        run: zsh scripts/build-deps.sh
-      - name: Save dependencies
-        if: steps.deps.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            deps/prefix
-            deps/stamps
-          key: ${{ steps.deps.outputs.cache-primary-key }}
+          name: wine-arm64-dev
+          run-id: 52225545150
+          github-token: ${{ github.token }}
+      - run: tar -xJf wine-arm64-dev.tar.xz; rm wine-arm64-dev.tar.xz; ls install install/lib/wine; du -sh install deps/prefix
 
       - name: FEX
         run: zsh scripts/build-fex.sh || { tail -60 logs/fex-*.log; exit 1; }
 
-      # Also after a FEX failure, so that one run shows both results
-      - name: Wine
-        if: ${{ !cancelled() && steps.built.outcome == 'success' }}
-        run: zsh scripts/build-wine.sh || { tail -40 logs/wine-configure.log; tail -80 logs/wine-make.log logs/wine-install.log; exit 1; }
-
       - name: Test programs
-        run: zsh scripts/build-tests.sh
+        run: zsh scripts/build-tests.sh || echo '@@ tests failed'; ls tests/bin | grep -c exe
 
       # Unsigned Wine: aarch64 and x86_64 must run. i386 needs the entitlement, so its result is recorded only.
       - name: Smoke test
@@ -133,20 +95,5 @@ jobs:
           install/bin/wineserver -k || true
           exit $fail
 
-      - name: Package for testing on a Mac
-        if: ${{ !cancelled() && hashFiles('install/bin/wine') != '' }}
-        run: tar -cJf wine-arm64-dev.tar.xz install deps/prefix tests/bin
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && hashFiles('wine-arm64-dev.tar.xz') != '' }}
-        with:
-          name: wine-arm64-dev
-          path: wine-arm64-dev.tar.xz
-          retention-days: 14
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: logs
-          path: |
-            logs
-            src/wine/config.log
-          if-no-files-found: ignore
+      - if: always()
+        run: for f in logs/smoke-*; do echo "@@ $f"; head -c 6000 $f; done
