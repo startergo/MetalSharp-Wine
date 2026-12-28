@@ -518,10 +518,56 @@ public:
   }
 };
 
+/* Temporary: when one block is translated over and over, log its bytes, its memory and the registers. */
+static void LoopDump(uint64_t Entry) {
+  static thread_local uint64_t Last;
+  static thread_local unsigned Repeats;
+  if (Entry != Last) {
+    Last = Entry;
+    Repeats = 0;
+    return;
+  }
+  ++Repeats;
+  if (Repeats < 1000 || (Repeats > 1008 && (Repeats & 0xffff) > 3)) {
+    return;
+  }
+  char B[900];
+  MEMORY_BASIC_INFORMATION Mbi {};
+  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Entry), MemoryBasicInformation, &Mbi, sizeof(Mbi), nullptr) ||
+      Mbi.State != MEM_COMMIT) {
+    return;
+  }
+  const auto RegionEnd = reinterpret_cast<uint64_t>(Mbi.BaseAddress) + Mbi.RegionSize;
+  int Off = snprintf(B, sizeof(B), "FEXLOOP n=%u entry %llx tick %lu alloc %llx base %llx size %llx prot %lx allocprot %lx type %lx\n", Repeats,
+                     (unsigned long long)Entry, (unsigned long)GetTickCount(), (unsigned long long)(uintptr_t)Mbi.AllocationBase,
+                     (unsigned long long)(uintptr_t)Mbi.BaseAddress, (unsigned long long)Mbi.RegionSize, (unsigned long)Mbi.Protect,
+                     (unsigned long)Mbi.AllocationProtect, (unsigned long)Mbi.Type);
+  auto Thread = GetTLS().ThreadState();
+  if (Thread) {
+    const auto& G = Thread->CurrentFrame->State.gregs;
+    Off += snprintf(B + Off, sizeof(B) - Off, "FEXLOOP regs");
+    for (int i = 0; i < 8; i++) {
+      Off += snprintf(B + Off, sizeof(B) - Off, " %08x", (unsigned)G[i]);
+    }
+    Off += snprintf(B + Off, sizeof(B) - Off, "\n");
+  }
+  uint64_t From = Entry - 48;
+  if (From < reinterpret_cast<uint64_t>(Mbi.BaseAddress)) {
+    From = Entry;
+  }
+  Off += snprintf(B + Off, sizeof(B) - Off, "FEXLOOP bytes %llx:", (unsigned long long)From);
+  for (uint64_t A = From; A < Entry + 144 && A < RegionEnd; A++) {
+    Off += snprintf(B + Off, sizeof(B) - Off, "%02x", *reinterpret_cast<const volatile uint8_t*>(A));
+  }
+  snprintf(B + Off, sizeof(B) - Off, "\n");
+  WLOG2(B);
+}
+
 /* Guest-RIP block-compile sampler: FEXCore calls this for every JIT-compiled
  * guest block (weak hook). A stable loop stops producing new blocks; the ring
  * buffer's tail at that point is the loop body's guest addresses. */
 static void GuestBlockLogger(uint64_t GuestEntry) {
+  LoopDump(GuestEntry);
   static uint64_t Ring[64];
   static unsigned RingIdx, Total;
   Ring[RingIdx++ & 63] = GuestEntry;
