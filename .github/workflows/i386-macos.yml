@@ -96,6 +96,7 @@ jobs:
             deps/stamps
           key: deps-${{ runner.os }}-${{ hashFiles('scripts/build-deps.sh', 'scripts/env.sh', 'scripts/config.site*') }}
       - name: Dependencies
+        id: built
         run: zsh scripts/build-deps.sh
       - name: Save dependencies
         if: steps.deps.outputs.cache-hit != 'true'
@@ -109,7 +110,9 @@ jobs:
       - name: FEX
         run: zsh scripts/build-fex.sh || { tail -60 logs/fex-*.log; exit 1; }
 
+      # Also after a FEX failure, so that one run shows both results
       - name: Wine
+        if: ${{ !cancelled() && steps.built.outcome == 'success' }}
         run: zsh scripts/build-wine.sh || { tail -40 logs/wine-configure.log; tail -80 logs/wine-make.log logs/wine-install.log; exit 1; }
 
       - name: Test programs
