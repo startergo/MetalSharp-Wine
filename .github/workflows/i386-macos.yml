@@ -99,7 +99,10 @@ jobs:
 
       - name: Package for testing on a Mac
         if: ${{ !cancelled() && hashFiles('install/bin/wine') != '' }}
-        run: tar -cJf wine-arm64-dev.tar.xz install deps/prefix tests/bin
+        shell: bash
+        run: |  # xz with all cores, one takes a quarter of an hour
+          command -v xz || brew install --quiet xz
+          tar -cf - install deps/prefix tests/bin | xz -T0 > wine-arm64-dev.tar.xz
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && hashFiles('wine-arm64-dev.tar.xz') != '' }}
         with:
