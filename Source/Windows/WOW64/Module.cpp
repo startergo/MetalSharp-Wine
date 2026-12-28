@@ -126,6 +126,8 @@ struct FrontendThreadData {
 
 class WowSyscallHandler;
 
+extern "C" NTSTATUS WINAPI NtReadVirtualMemory(HANDLE, const void*, void*, SIZE_T, SIZE_T*);
+
 namespace {
 namespace BridgeInstrs {
   // These directly jumped to by the guest to make system calls
@@ -890,6 +892,8 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   LogMan::Msg::DFmt("pc: {:X} eip: {:X} code: {:X}", Context->Pc, WowContext->Eip, Exception->ExceptionCode);
 
   auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
+  const auto LoggedFault = Fault;
+  const uint32_t LoggedEip = WowContext->Eip;
   BOOL FirstChance = TRUE;
   EXCEPTION_RECORD GuestException =
     FEX::Windows::HandleGuestException(Fault, *Exception, WowContext->Eip, WowContext->Eax, WowContext->Ecx, FirstChance);
@@ -904,12 +908,53 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   // wow64.dll will handle adjusting PC in the dispatched context after a breakpoint
 
   Context::UnlockJITContext();
-  { static volatile unsigned N; if ((++N & 0xF) == 1) {
-      char B[200];
-      snprintf(B, sizeof(B), "FEXRAISE eip %08x esp %08x ppc %llx gripeip %llx\n",
-               WowContext->Eip, WowContext->Esp, (unsigned long long)Context->Pc,
-               (unsigned long long)(Thread ? Thread->CurrentFrame->State.rip : 0));
-      WLOG2(B); } }
+  { /* Temporary: every guest exception, with what is at its address and the handler chain */
+    static volatile unsigned N;
+    if (++N <= 3000) {
+      char B[1024];
+      auto Read = [](uint32_t Address, void* Data, SIZE_T Size) {
+        SIZE_T Done = 0;
+        return !NtReadVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(static_cast<uint64_t>(Address)), Data, Size, &Done) && Done == Size;
+      };
+      MEMORY_BASIC_INFORMATION Mem {};
+      NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(static_cast<uint64_t>(LoggedEip)), MemoryBasicInformation, &Mem, sizeof(Mem), nullptr);
+      const auto Range = InvalidationTracker->QueryExecutableRange(LoggedEip);
+      int Off = snprintf(B, sizeof(B),
+                         "FEXEXC n=%u eip %08x code %08x np %u info %llx %llx gen %u sig %u trap %u err %x efl %08x eax %08x ecx %08x edx "
+                         "%08x ebx %08x esp %08x ebp %08x esi %08x edi %08x mem base %llx alloc %llx size %llx state %x prot %x type %x range "
+                         "%llx+%llx w%u v%u bytes",
+                         N, LoggedEip, (unsigned)GuestException.ExceptionCode, (unsigned)GuestException.NumberParameters,
+                         (unsigned long long)GuestException.ExceptionInformation[0], (unsigned long long)GuestException.ExceptionInformation[1],
+                         (unsigned)LoggedFault.FaultToTopAndGeneratedException, (unsigned)LoggedFault.Signal, (unsigned)LoggedFault.TrapNo,
+                         (unsigned)LoggedFault.err_code, (unsigned)WowContext->EFlags, (unsigned)WowContext->Eax, (unsigned)WowContext->Ecx,
+                         (unsigned)WowContext->Edx, (unsigned)WowContext->Ebx, (unsigned)WowContext->Esp, (unsigned)WowContext->Ebp,
+                         (unsigned)WowContext->Esi, (unsigned)WowContext->Edi, (unsigned long long)Mem.BaseAddress,
+                         (unsigned long long)Mem.AllocationBase, (unsigned long long)Mem.RegionSize, (unsigned)Mem.State, (unsigned)Mem.Protect,
+                         (unsigned)Mem.Type, (unsigned long long)Range.Base, (unsigned long long)Range.Size, Range.Writable, Range.Validate);
+      uint8_t Code[24];
+      if (Read(LoggedEip, Code, sizeof(Code))) {
+        for (auto Byte : Code) {
+          Off += snprintf(B + Off, sizeof(B) - Off, " %02x", Byte);
+        }
+      } else {
+        Off += snprintf(B + Off, sizeof(B) - Off, " unreadable");
+      }
+      Off += snprintf(B + Off, sizeof(B) - Off, " chain");
+      uint32_t Frame = 0;
+      Read(static_cast<uint32_t>(Thread->CurrentFrame->State.fs_cached), &Frame, sizeof(Frame));
+      for (int i = 0; i < 5 && Frame != ~0U; i++) {
+        uint32_t Entry[2];
+        if (!Read(Frame, Entry, sizeof(Entry))) {
+          Off += snprintf(B + Off, sizeof(B) - Off, " %08x:bad", Frame);
+          break;
+        }
+        Off += snprintf(B + Off, sizeof(B) - Off, " %08x:%08x", Frame, Entry[1]);
+        Frame = Entry[0];
+      }
+      snprintf(B + Off, sizeof(B) - Off, "\n");
+      WLOG2(B);
+    }
+  }
   NtRaiseException(&GuestException, EntryCtx, FirstChance);
   return false;
 }
@@ -937,7 +982,21 @@ void BTCpuNotifyMemoryDirty(void* Address, SIZE_T Size) {
   InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
 }
 
+/* Temporary: changes to low memory, where the program's own allocations are */
+static void LogMemoryChange(const char* What, void* Address, SIZE_T Size, ULONG Arg, ULONG Prot, ULONG Status) {
+  static volatile unsigned N;
+  if (reinterpret_cast<uint64_t>(Address) - 0x0a000000 < 0x04000000 && ++N <= 20000) {
+    char B[160];
+    snprintf(B, sizeof(B), "FEXMEM %s %llx+%llx arg %x prot %x status %x\n", What, (unsigned long long)Address, (unsigned long long)Size,
+             (unsigned)Arg, (unsigned)Prot, (unsigned)Status);
+    WLOG2(B);
+  }
+}
+
 void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, ULONG Status) {
+  if (After) {
+    LogMemoryChange("alloc", Address, Size, Type, Prot, Status);
+  }
   if (!After) {
     ThreadCreationMutex.lock();
   } else {
@@ -950,6 +1009,9 @@ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, 
 }
 
 void BTCpuNotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, ULONG Status) {
+  if (After) {
+    LogMemoryChange("protect", Address, Size, 0, NewProt, Status);
+  }
   if (!After) {
     ThreadCreationMutex.lock();
   } else {
@@ -961,6 +1023,9 @@ void BTCpuNotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL Af
 }
 
 void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, ULONG Status) {
+  if (After) {
+    LogMemoryChange("free", Address, Size, FreeType, 0, Status);
+  }
   if (!After) {
     ThreadCreationMutex.lock();
   } else {
@@ -1007,6 +1072,11 @@ void BTCpuNotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After, 
 }
 
 void BTCpuNotifyProcessExecuteFlagsChange(ULONG Flags) {
+  {
+    char B[64];
+    snprintf(B, sizeof(B), "FEXFLAGS %x\n", (unsigned)Flags);
+    WLOG2(B);
+  }
   std::scoped_lock Lock(ThreadCreationMutex);
   InvalidationTracker->HandleProcessExecuteFlagsChange(Flags);
 }
