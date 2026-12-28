@@ -35,11 +35,13 @@ for f in $(find $D -type f \( -name '*.dylib' -o -name '*.so' -o -perm -u+x \));
   args=()
   id=$(otool -D $f | sed -n 2p)
   [[ $id == $B/* ]] && args+=(-id @rpath/${id#$B/})
+  [[ $id == ${B%/deps/prefix/lib}/install/* ]] && args+=(-id @rpath/${id:t})   # FEX's unix libraries
   for dep in $(otool -L $f | tail -n +2 | awk '{print $1}' | grep "^$B/"); do args+=(-change $dep @rpath/${dep#$B/}); done
   for rp in $(otool -l $f | awk '/LC_RPATH/{getline; getline; print $2}'); do [[ $rp == /* ]] && args+=(-delete_rpath $rp); done
   otool -l $f | grep -q "path $want " || args+=(-add_rpath $want)
   (( $#args )) && install_name_tool $args $f 2>/dev/null
   codesign -f -s - $f 2>/dev/null
 done
+mkdir -p $ROOT/toolchain/mingw-shims   # env.sh fills it from the toolchain, which signing doesn't need
 mv $D/bin/wine $D/bin/wine-launcher   # the name sign-app.sh expects
 echo "staged: $D"

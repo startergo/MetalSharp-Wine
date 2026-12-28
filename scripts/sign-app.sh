@@ -131,4 +131,4 @@ codesign $opts --entitlements $ENT $APP/Contents/MacOS/wine
 codesign $opts --entitlements $ENT $APP
 codesign --verify --strict --deep $APP && echo "signed: $APP ($IDENTITY)"
 # Still held to macOS 15 after signing (package.sh relabelled what needed it)
-[[ -n $MACOS15_SDK ]] && python3 -I $S/macos-floor.py --sdk $MACOS15_SDK $APP
+if [[ -n $MACOS15_SDK ]]; then python3 -I $S/macos-floor.py --sdk $MACOS15_SDK $APP; fi

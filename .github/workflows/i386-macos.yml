@@ -115,13 +115,19 @@ jobs:
         if: ${{ !cancelled() && steps.built.outcome == 'success' }}
         run: zsh scripts/build-wine.sh || { tail -40 logs/wine-configure.log; tail -80 logs/wine-make.log logs/wine-install.log; exit 1; }
 
+      # wine.inf copies these into every new prefix, and setupapi retries a missing file forever
+      - name: Fonts and shader compilers
+        run: |
+          zsh scripts/fetch-fonts.sh
+          zsh scripts/stage-shader-compilers.sh
+
       - name: Test programs
         run: zsh scripts/build-tests.sh hello trapfault  # the others need extra libraries and SDKs
 
       # Unsigned Wine: aarch64 and x86_64 must run. i386 needs the entitlement, so its result is recorded only.
       - name: Smoke test
         run: |
-          export WINEPREFIX=$PWD/prefixes/smoke WINEDEBUG=err+all
+          export WINEPREFIX=$PWD/prefixes/smoke WINEDEBUG=err+all WINEDLLOVERRIDES="mscoree,mshtml="  # no Mono or Gecko here to install
           mkdir -p prefixes
           timeout 600 install/bin/wine wineboot -i > logs/smoke-wineboot.log 2>&1 || echo "wineboot: exit status $?"
           fail=0
