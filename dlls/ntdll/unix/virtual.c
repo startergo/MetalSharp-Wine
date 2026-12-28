@@ -4765,6 +4765,25 @@ void virtual_wx_end_store( void *addr, SIZE_T size )
 
 
 /***********************************************************************
+ *           is_stack_frame_writable
+ *
+ * Whether an exception frame can be written to [stack, stack + size). The signal of a fault is
+ * blocked while its handler runs, and macOS then retries the faulting instruction forever.
+ */
+static BOOL is_stack_frame_writable( char *stack, size_t size )
+{
+    char *page;
+    BOOL ret = TRUE;
+
+    mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+    for (page = ROUND_ADDR( stack, host_page_mask ); page < stack + size; page += host_page_size)
+        if (!(get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)) ret = FALSE;
+    mutex_unlock( &virtual_mutex );
+    return ret;
+}
+
+
+/***********************************************************************
  *           virtual_setup_exception
  */
 void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t size, EXCEPTION_RECORD *rec )
@@ -4802,6 +4821,13 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
          * SEH can unwind and recover from; WoW64's translated code faults
          * with its stack pointer that low (the emulator's frames share the
          * guest stack), so aborting kills programs that Windows runs. */
+        if (!is_stack_frame_writable( stack, size ))
+        {
+            /* nothing left to report the exception on: Windows ends the process */
+            ERR( "stack overflow addr %p stack %p (%p-%p-%p), ending the process\n",
+                 rec->ExceptionAddress, stack, stack_info.start, stack_info.limit, stack_info.end );
+            abort_process( STATUS_STACK_OVERFLOW );
+        }
         rec->ExceptionCode = STATUS_STACK_OVERFLOW;
         rec->NumberParameters = 0;
     }
@@ -4815,6 +4841,12 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
             rec->NumberParameters = 0;
         }
         mutex_unlock( &virtual_mutex );
+        if (!is_stack_frame_writable( stack, size ))
+        {
+            ERR( "can't write exception frame, addr %p stack %p (%p-%p-%p), ending the process\n",
+                 rec->ExceptionAddress, stack, stack_info.start, stack_info.limit, stack_info.end );
+            abort_process( STATUS_STACK_OVERFLOW );
+        }
     }
 #if defined(VALGRIND_MAKE_MEM_UNDEFINED)
     VALGRIND_MAKE_MEM_UNDEFINED( stack, size );
