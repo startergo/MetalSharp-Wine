@@ -52,6 +52,8 @@ public:
     DecodedBlockStatus BlockStatus;
     bool IsEntryPoint {};
     bool ForceFullSMCDetection {};
+    // MetalSharp: how many bytes were read of the instruction that failed to decode and ended the block; its InstSize is 0.
+    uint8_t FailedInstSize {};
     fextl::vector<DataMask> DataMasks;
   };
 
