@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: i386-macos-${{ github.ref }}
+  group: i386-macos-${{ github.sha }}
   cancel-in-progress: true
 
 env:
