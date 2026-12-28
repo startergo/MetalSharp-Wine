@@ -5000,6 +5000,51 @@ void OpDispatchBuilder::INTOp(OpcodeArgs) {
   }
 }
 
+void OpDispatchBuilder::BOUNDOp(OpcodeArgs) {
+  // BOUND r, m&m
+  // Raises #BR when the signed index in the register is below the first or above the second bound in memory.
+  // No flags are modified.
+  const auto Size = OpSizeFromSrc(Op);
+  const auto SizeBytes = IR::OpSizeToSize(Size);
+  const auto SizeBits = IR::OpSizeAsBits(Size);
+
+  // Calculate flags early.
+  CalculateDeferredFlags();
+
+  Ref Index = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
+  Ref Address = MakeSegmentAddress(Op, Op->Src[0]);
+  Ref Lower = _LoadMemGPRAutoTSO(Size, Address, OpSize::i8Bit);
+  Ref Upper = _LoadMemGPRAutoTSO(Size, Add(OpSize::i32Bit, Address, SizeBytes), OpSize::i8Bit);
+
+  // With everything sign extended to 64-bit neither difference can overflow, so the sign bit of either one being set means
+  // that the index is out of range. This doesn't touch NZCV.
+  Index = _Sbfe(OpSize::i64Bit, SizeBits, 0, Index);
+  Lower = _Sbfe(OpSize::i64Bit, SizeBits, 0, Lower);
+  Upper = _Sbfe(OpSize::i64Bit, SizeBits, 0, Upper);
+  Ref OutOfRange = _Or(OpSize::i64Bit, Sub(OpSize::i64Bit, Index, Lower), Sub(OpSize::i64Bit, Upper, Index));
+
+  auto CondJump_ = CondJumpBit(OutOfRange, 63, false);
+  auto FaultBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
+  SetFalseJumpTarget(CondJump_, FaultBlock);
+  SetCurrentCodeBlock(FaultBlock);
+  StartNewBlock();
+
+  // #BR is a fault, RIP stays on the instruction.
+  _StoreContextGPR(GetGPROpSize(), GetRelocatedPC(Op, -Op->InstSize), offsetof(FEXCore::Core::CPUState, rip));
+  Break(BreakDefinition {
+    .ErrorRegister = 0,
+    .Signal = Core::FAULT_SIGSEGV,
+    .TrapNumber = X86State::X86_TRAPNO_BR,
+    .si_code = 0x80,
+  });
+
+  // Make sure to start a new block after ending this one
+  auto JumpTarget = CreateNewCodeBlockAfter(FaultBlock);
+  SetTrueJumpTarget(CondJump_, JumpTarget);
+  SetCurrentCodeBlock(JumpTarget);
+  StartNewBlock();
+}
+
 void OpDispatchBuilder::TZCNT(OpcodeArgs) {
   // _FindTrailingZeroes ignores upper garbage so we don't need to mask
   Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
