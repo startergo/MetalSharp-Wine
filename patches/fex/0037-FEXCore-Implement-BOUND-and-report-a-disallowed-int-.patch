@@ -1,0 +1,293 @@
+From 1e002d9b4061b92e5887e882f4e103565c2bce71 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 04:14:10 +0000
+Subject: [PATCH] FEXCore: Implement BOUND, and report a disallowed int $n as
+ an access violation
+
+In 32-bit code 0x62 with a memory operand is BOUND, but it was always
+decoded as the EVEX prefix and raised an illegal instruction exception.
+Implement it: a signed compare of the register with the two bounds in
+memory, #BR with EIP on the instruction when it is out of range. The
+register form and 64-bit code still treat 0x62 as EVEX, so it stays invalid.
+On Windows #BR becomes EXCEPTION_ARRAY_BOUNDS_EXCEEDED.
+
+An "int $n" that user mode may not execute (int 1, for example) raises #GP,
+which Windows reports as EXCEPTION_ACCESS_VIOLATION on the instruction, with
+the parameters 0 and -1. It was reported as an illegal instruction.
+
+AquaMark3's protector executes both on purpose and checks the exceptions in
+its handler. This is the FEX counterpart of the wine-mavericks patches 0019
+and 0020, which fix the same two cases in ntdll's i386 signal handlers.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EWX9zxqSUDLGw2zE6gWw7R
+---
+ FEXCore/Source/Interface/Core/Frontend.cpp    |  5 ++
+ .../Interface/Core/OpcodeDispatcher.cpp       | 45 ++++++++++++++++
+ .../Source/Interface/Core/OpcodeDispatcher.h  |  1 +
+ .../Interface/Core/X86Tables/BaseTables.cpp   |  9 +++-
+ Source/Windows/Common/Exception.h             | 10 +++-
+ unittests/32Bit_ASM/Primary/Primary_62.asm    | 51 +++++++++++++++++++
+ .../FEXLinuxTests/tests/signal/bound.32.cpp   | 46 +++++++++++++++++
+ 7 files changed, 165 insertions(+), 2 deletions(-)
+ create mode 100644 unittests/32Bit_ASM/Primary/Primary_62.asm
+ create mode 100644 unittests/FEXLinuxTests/tests/signal/bound.32.cpp
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 57b1ab3f..a6469991 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -832,6 +832,11 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
+       return NormalOp(LocalInfo, Op, options);
+     }
+   } else if (Info->Type == FEXCore::X86Tables::TYPE_GROUP_EVEX) {
++    if (!BlockInfo.Is64BitMode) {
++      // BOUND with a memory operand. The register form is the EVEX prefix, which NormalOp rejects as invalid.
++      return NormalOp(&Info->OpcodeDispatcher.Indirect[0], Op);
++    }
++
+     FEXCORE_TELEMETRY_SET(TYPE_USES_EVEX_OPS, 1);
+     // EVEX unsupported
+     return DecodedBlockStatus::INVALID_INST;
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 43572b8d..40dfd801 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -5000,6 +5000,51 @@ void OpDispatchBuilder::INTOp(OpcodeArgs) {
+   }
+ }
+ 
++void OpDispatchBuilder::BOUNDOp(OpcodeArgs) {
++  // BOUND r, m&m
++  // Raises #BR when the signed index in the register is below the first or above the second bound in memory.
++  // No flags are modified.
++  const auto Size = OpSizeFromSrc(Op);
++  const auto SizeBytes = IR::OpSizeToSize(Size);
++  const auto SizeBits = IR::OpSizeAsBits(Size);
++
++  // Calculate flags early.
++  CalculateDeferredFlags();
++
++  Ref Index = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
++  Ref Address = MakeSegmentAddress(Op, Op->Src[0]);
++  Ref Lower = _LoadMemGPRAutoTSO(Size, Address, OpSize::i8Bit);
++  Ref Upper = _LoadMemGPRAutoTSO(Size, Add(OpSize::i32Bit, Address, SizeBytes), OpSize::i8Bit);
++
++  // With everything sign extended to 64-bit neither difference can overflow, so the sign bit of either one being set means
++  // that the index is out of range. This doesn't touch NZCV.
++  Index = _Sbfe(OpSize::i64Bit, SizeBits, 0, Index);
++  Lower = _Sbfe(OpSize::i64Bit, SizeBits, 0, Lower);
++  Upper = _Sbfe(OpSize::i64Bit, SizeBits, 0, Upper);
++  Ref OutOfRange = _Or(OpSize::i64Bit, Sub(OpSize::i64Bit, Index, Lower), Sub(OpSize::i64Bit, Upper, Index));
++
++  auto CondJump_ = CondJumpBit(OutOfRange, 63, false);
++  auto FaultBlock = CreateNewCodeBlockAfter(GetCurrentBlock());
++  SetFalseJumpTarget(CondJump_, FaultBlock);
++  SetCurrentCodeBlock(FaultBlock);
++  StartNewBlock();
++
++  // #BR is a fault, RIP stays on the instruction.
++  _StoreContextGPR(GetGPROpSize(), GetRelocatedPC(Op, -Op->InstSize), offsetof(FEXCore::Core::CPUState, rip));
++  Break(BreakDefinition {
++    .ErrorRegister = 0,
++    .Signal = Core::FAULT_SIGSEGV,
++    .TrapNumber = X86State::X86_TRAPNO_BR,
++    .si_code = 0x80,
++  });
++
++  // Make sure to start a new block after ending this one
++  auto JumpTarget = CreateNewCodeBlockAfter(FaultBlock);
++  SetTrueJumpTarget(CondJump_, JumpTarget);
++  SetCurrentCodeBlock(JumpTarget);
++  StartNewBlock();
++}
++
+ void OpDispatchBuilder::TZCNT(OpcodeArgs) {
+   // _FindTrailingZeroes ignores upper garbage so we don't need to mask
+   Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.AllowUpperGarbage = true});
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 86901682..38a6148d 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -367,6 +367,7 @@ public:
+   void ALUOp(OpcodeArgs, FEXCore::IR::IROps ALUIROp, FEXCore::IR::IROps AtomicFetchOp, unsigned SrcIdx, bool DestRAX);
+   void LSLOp(OpcodeArgs);
+   void INTOp(OpcodeArgs);
++  void BOUNDOp(OpcodeArgs);
+   void SyscallOp(OpcodeArgs, bool IsSyscallInst);
+   void ThunkOp(OpcodeArgs);
+   void LEAOp(OpcodeArgs);
+diff --git a/FEXCore/Source/Interface/Core/X86Tables/BaseTables.cpp b/FEXCore/Source/Interface/Core/X86Tables/BaseTables.cpp
+index 265b575d..2ebecf1c 100644
+--- a/FEXCore/Source/Interface/Core/X86Tables/BaseTables.cpp
++++ b/FEXCore/Source/Interface/Core/X86Tables/BaseTables.cpp
+@@ -31,6 +31,7 @@ enum Primary_LUT {
+   ENTRY_48,
+   ENTRY_60,
+   ENTRY_61,
++  ENTRY_62,
+   ENTRY_63,
+   ENTRY_9A,
+   ENTRY_A0,
+@@ -122,6 +123,12 @@ constexpr std::array<X86InstInfo[2], ENTRY_MAX> Primary_ArchSelect_LUT = {{
+     {"POPA",   TYPE_INST, FLAGS_DEBUG_MEM_ACCESS, 0, { .OpDispatch = &IR::OpDispatchBuilder::POPAOp } },
+     {"", TYPE_INVALID, FLAGS_NONE, 0, { .OpDispatch = nullptr } },
+   },
++  // ENTRY_62
++  // Used by the decoder only outside of 64-bit mode; in 64-bit mode this byte is always the EVEX prefix.
++  {
++    {"BOUND",  TYPE_INST, FLAGS_MODRM | FLAGS_SF_MOD_MEM_ONLY | FLAGS_DEBUG_MEM_ACCESS, 0, { .OpDispatch = &IR::OpDispatchBuilder::BOUNDOp } },
++    {"", TYPE_INVALID, FLAGS_NONE, 0, { .OpDispatch = nullptr } },
++  },
+   // ENTRY_63
+   {
+     {"ARPL",   TYPE_INST, GenFlagsSameSize(SIZE_16BIT) | FLAGS_MODRM | FLAGS_SF_MOD_DST, 0, { .OpDispatch = &IR::OpDispatchBuilder::ARPLOp } },
+@@ -277,7 +284,7 @@ const std::array<X86InstInfo, MAX_PRIMARY_TABLE_SIZE> BaseOps = []() consteval {
+ 
+     {0x60, 1, X86InstInfo{"", TYPE_ARCH_DISPATCHER, FLAGS_NONE, 0, { .Indirect = Primary_ArchSelect_LUT[ENTRY_60] }}},
+     {0x61, 1, X86InstInfo{"", TYPE_ARCH_DISPATCHER, FLAGS_NONE, 0, { .Indirect = Primary_ArchSelect_LUT[ENTRY_61] }}},
+-    {0x62, 1, X86InstInfo{"",       TYPE_GROUP_EVEX, FLAGS_NONE,                                                                           0}},
++    {0x62, 1, X86InstInfo{"", TYPE_GROUP_EVEX, FLAGS_NONE, 0, { .Indirect = Primary_ArchSelect_LUT[ENTRY_62] }}},
+     {0x63, 1, X86InstInfo{"", TYPE_ARCH_DISPATCHER, FLAGS_NONE, 0, { .Indirect = Primary_ArchSelect_LUT[ENTRY_63] }}},
+ 
+     {0x68, 1, X86InstInfo{"PUSH",   TYPE_INST, GenFlagsSameSize(SIZE_64BITDEF) | FLAGS_DEBUG_MEM_ACCESS | FLAGS_DISPLACE_SIZE_DIV_2 | FLAGS_SRC_SEXT, 4}},
+diff --git a/Source/Windows/Common/Exception.h b/Source/Windows/Common/Exception.h
+index 12162233..b438df0a 100644
+--- a/Source/Windows/Common/Exception.h
++++ b/Source/Windows/Common/Exception.h
+@@ -66,7 +66,14 @@ static inline EXCEPTION_RECORD HandleGuestException(FEXCore::Core::CpuStateFrame
+           Dst.ExceptionInformation[0] = Rax;
+           // Note that ExceptionAddress doesn't equal the reported context RIP here, this discrepancy expected and not having it can trigger anti-debug logic.
+           return Dst;
+-        default: LogMan::Msg::EFmt("Unknown interrupt: 0x{:X}", Fault.err_code >> 3); break;
++        default:
++          // User mode isn't allowed to raise any other interrupt, Windows reports the resulting #GP as an access violation
++          // on the instruction.
++          Dst.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
++          Dst.NumberParameters = 2;
++          Dst.ExceptionInformation[0] = EXCEPTION_READ_FAULT;
++          Dst.ExceptionInformation[1] = ~ULONG_PTR {0};
++          return Dst;
+         }
+       } else {
+         Dst.ExceptionCode = EXCEPTION_PRIV_INSTRUCTION;
+@@ -74,6 +81,7 @@ static inline EXCEPTION_RECORD HandleGuestException(FEXCore::Core::CpuStateFrame
+       }
+       break;
+     case FEXCore::X86State::X86_TRAPNO_OF: Dst.ExceptionCode = EXCEPTION_INT_OVERFLOW; return Dst;
++    case FEXCore::X86State::X86_TRAPNO_BR: Dst.ExceptionCode = EXCEPTION_ARRAY_BOUNDS_EXCEEDED; return Dst;
+     case FEXCore::X86State::X86_TRAPNO_PF:
+       // A page-fault raised by an explicit break in JIT code is always an execute fault
+       Dst.NumberParameters = 2;
+diff --git a/unittests/32Bit_ASM/Primary/Primary_62.asm b/unittests/32Bit_ASM/Primary/Primary_62.asm
+new file mode 100644
+index 00000000..60f8601b
+--- /dev/null
++++ b/unittests/32Bit_ASM/Primary/Primary_62.asm
+@@ -0,0 +1,51 @@
++%ifdef CONFIG
++{
++  "RegData": {
++    "RAX": "0x00000003",
++    "RBX": "0xFFFFFFFB",
++    "RCX": "0x00000008",
++    "RDX": "0x1234FFFB",
++    "RSI": "0x000008D5"
++  },
++  "MemoryRegions": {
++    "0xE0000000": "4096"
++  },
++  "Mode": "32BIT"
++}
++%endif
++
++; bound with the index in range must do nothing, both bounds are inclusive and signed.
++mov edi, 0xE0000000
++mov esp, 0xE0000800
++mov dword [edi + 0], -5
++mov dword [edi + 4], 8
++mov word [edi + 8], -5
++mov word [edi + 10], 8
++; Bounds where the difference to the index overflows 32-bit
++mov dword [edi + 12], 0x80000000
++mov dword [edi + 16], 0x7FFFFFFF
++
++mov eax, 3
++mov ebx, -5
++mov ecx, 8
++; Upper half must be ignored with 16-bit operands
++mov edx, 0x1234FFFB
++
++; Set CF, PF, AF, ZF, SF and OF, they need to survive
++push 0x8D5
++popfd
++
++bound eax, [edi]
++bound ebx, [edi]
++bound ecx, [edi]
++bound ax, [edi + 8]
++bound cx, [edi + 8]
++bound dx, [edi + 8]
++bound eax, [edi + 12]
++bound ebx, [edi + 12]
++
++pushfd
++pop esi
++and esi, 0x8D5
++
++hlt
+diff --git a/unittests/FEXLinuxTests/tests/signal/bound.32.cpp b/unittests/FEXLinuxTests/tests/signal/bound.32.cpp
+new file mode 100644
+index 00000000..0a3945d1
+--- /dev/null
++++ b/unittests/FEXLinuxTests/tests/signal/bound.32.cpp
+@@ -0,0 +1,46 @@
++#include "invalid_util.h"
++
++#include <catch2/catch_test_macros.hpp>
++
++#include <signal.h>
++#include <stdint.h>
++
++extern "C" void BoundInstruction();
++
++#pragma GCC diagnostic ignored "-Wattributes" // Suppress warning in case control-flow checks aren't enabled
++__attribute__((naked, nocf_check)) static void OutOfRangeBound() {
++  __asm volatile(R"(
++  sub esp, 8;
++  mov dword ptr [esp], -5;
++  mov dword ptr [esp + 4], 8;
++  mov eax, 9;
++  BoundInstruction:
++  bound eax, [esp];
++  add esp, 8;
++  ret;
++  )");
++}
++
++unsigned long EXPECTED_RIP = reinterpret_cast<unsigned long>(&BoundInstruction);
++constexpr int EXPECTED_TRAPNO = 5;
++constexpr int EXPECTED_ERR = 0;
++constexpr int EXPECTED_SIGNAL = SIGSEGV;
++
++TEST_CASE("Signals: BOUND out of range") {
++  // The fault leaves EIP on the instruction, skip over it.
++  capturing_handler_skip = 3;
++  struct sigaction act {};
++  act.sa_sigaction = CapturingHandler;
++  act.sa_flags = SA_SIGINFO;
++  sigaction(SIGSEGV, &act, nullptr);
++  sigaction(SIGTRAP, &act, nullptr);
++  sigaction(SIGILL, &act, nullptr);
++
++  OutOfRangeBound();
++
++  REQUIRE(from_handler.has_value());
++  CHECK(from_handler->mctx.gregs[REG_EIP] == EXPECTED_RIP);
++  CHECK(from_handler->mctx.gregs[REG_TRAPNO] == EXPECTED_TRAPNO);
++  CHECK(from_handler->mctx.gregs[REG_ERR] == EXPECTED_ERR);
++  CHECK(from_handler->signal == EXPECTED_SIGNAL);
++}
+-- 
+2.43.0
+
