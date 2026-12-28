@@ -1,5 +1,6 @@
 #!/bin/zsh
 # Build the Windows test/benchmark programs for every PE architecture we run.
+# Usage: build-tests.sh [name]...   (default: every source in tests/src)
 # A source says what it needs in comment lines among its first three:
 #   /* archs: x86_64 i686 */     the architectures it is built for (this one must be the first line; default: all three)
 #   /* libs: d3d11 dxgi */       import libraries beyond the defaults
@@ -9,7 +10,8 @@ set -e
 source ${0:A:h}/env.sh
 unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
 mkdir -p $ROOT/tests/bin
-for src in $ROOT/tests/src/*.c; do
+names=($@); (( $#names )) || names=($ROOT/tests/src/*.c(:t:r))
+for src in $ROOT/tests/src/${^names}.c; do
   archs=($(sed -n '1s|^/\* archs: \(.*\) \*/$|\1|p' $src))
   (( $#archs )) || archs=(aarch64 x86_64 i686)
   libs=($(sed -n '1,3s|^/\* libs: \(.*\) \*/$|\1|p' $src))

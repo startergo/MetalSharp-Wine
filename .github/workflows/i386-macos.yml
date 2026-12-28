@@ -1,0 +1,116 @@
+name: i386 on macOS
+
+# Builds the arm64 Wine and FEX from the pinned sources and runs the smoke tests, i386 included.
+on:
+  push:
+    branches: [wine-17-32bit]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: i386-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and smoke test
+    runs-on: macos-26
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          brew install --quiet meson ninja pkgconf autoconf automake libtool bison flex nasm gettext gperf coreutils || true
+          for t in cmake meson ninja pkgconf nasm timeout; do command -v $t || { echo "missing $t"; exit 1; }; done
+          mkdir -p logs deps toolchain downloads
+          xcodebuild -version; xcrun --show-sdk-version; sysctl -n hw.ncpu hw.memsize
+
+      # The pins are commits of this repository's own source branches, so fetch them from here and not
+      # from .gitmodules' upstream URLs
+      - name: Sources
+        run: |
+          self=https://github.com/${{ github.repository }}.git
+          for s in wine FEX; do
+            pin=$(git ls-tree HEAD src/$s | awk '{print $3}')
+            git init -q src/$s
+            git -C src/$s fetch -q --depth 1 $self $pin
+            git -C src/$s checkout -q FETCH_HEAD
+          done
+          git -C src/FEX submodule update --init --recursive --depth 1
+
+      - name: Toolchain
+        run: zsh scripts/fetch-toolchain.sh
+
+      - name: Restore dependencies
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/prefix
+            deps/stamps
+          key: deps-${{ runner.os }}-${{ hashFiles('scripts/build-deps.sh', 'scripts/env.sh', 'scripts/config.site*', 'patches/gst-plugins-bad/**') }}
+      - name: Dependencies
+        id: built
+        run: zsh scripts/build-deps.sh
+      - name: Save dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            deps/prefix
+            deps/stamps
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - name: FEX
+        run: zsh scripts/build-fex.sh || { tail -60 logs/fex-*.log; exit 1; }
+
+      # Also after a FEX failure, so that one run shows both results
+      - name: Wine
+        if: ${{ !cancelled() && steps.built.outcome == 'success' }}
+        run: zsh scripts/build-wine.sh || { tail -40 logs/wine-configure.log; tail -80 logs/wine-make.log logs/wine-install.log; exit 1; }
+
+      # wine.inf copies these into every new prefix, and setupapi retries a missing file forever
+      - name: Fonts, Mono, Gecko and shader compilers
+        run: |
+          zsh scripts/fetch-fonts.sh
+          zsh scripts/fetch-addons.sh
+          zsh scripts/stage-shader-compilers.sh
+
+      - name: Test programs
+        run: zsh scripts/build-tests.sh hello trapfault smc  # the others need extra libraries and SDKs
+
+      # Unsigned Wine: aarch64 and x86_64 must run. i386 needs the entitlement, so its result is recorded only.
+      - name: Smoke test
+        run: |
+          export WINEPREFIX=$PWD/prefixes/smoke WINEDEBUG=err+all WINEDLLOVERRIDES="mscoree,mshtml="
+          mkdir -p prefixes
+          timeout 600 install/bin/wine wineboot -i > logs/smoke-wineboot.log 2>&1 || echo "wineboot: exit status $?"
+          fail=0
+          for a in aarch64 x86_64 i686; do
+            rc=0; timeout 120 install/bin/wine tests/bin/hello-$a.exe > logs/smoke-hello-$a.log 2>&1 || rc=$?
+            echo "== hello-$a: exit status $rc"; tail -20 logs/smoke-hello-$a.log
+            [[ $rc -eq 0 || $a == i686 ]] || fail=1
+          done
+          install/bin/wineserver -k || true
+          exit $fail
+
+      - name: Package for testing on a Mac
+        if: ${{ !cancelled() && hashFiles('install/bin/wine') != '' }}
+        run: tar -cJf wine-arm64-dev.tar.xz install deps/prefix tests/bin
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && hashFiles('wine-arm64-dev.tar.xz') != '' }}
+        with:
+          name: wine-arm64-dev
+          path: wine-arm64-dev.tar.xz
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: logs
+          path: |
+            logs
+            src/wine/config.log
+          if-no-files-found: ignore
