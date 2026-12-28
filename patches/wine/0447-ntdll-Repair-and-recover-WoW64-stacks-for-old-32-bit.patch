@@ -1,0 +1,206 @@
+From a691b3f58d9e924feb0bf7e52a12f2fa8a3f327d Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:44:54 +0000
+Subject: [PATCH 447/447] ntdll: Repair and recover WoW64 stacks for old 32-bit
+ programs.
+
+- A 32-bit thread whose initial Esp was captured before its stack existed
+  gets the real stack top.
+- Win9x-era programs put their stack at the very top of the 4GB space without
+  allocating it (AquaMark3's startup is one): map those pages on demand.
+- A packer can write-protect the page of its own stack that holds its code and
+  keep storing next to it: let the stores through on ARM64 macOS, FEX reads
+  guest code as data.
+- Deliver a stack overflow that still fits in the stack's last page as an
+  exception, which the program can handle, instead of ending the thread.
+- Commit reserved writable pages of the emulator's arena when they are read.
+---
+ dlls/ntdll/unix/thread.c  |  15 +++++
+ dlls/ntdll/unix/virtual.c | 127 ++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 137 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 9c9e842e..267714ff 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1205,6 +1205,21 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
+         if ((status = virtual_alloc_thread_stack( &stack, 0, limit, reserve_size, commit_size, TRUE )))
+             return status;
+         wow_teb->Tib.StackBase = PtrToUlong( stack.StackBase );
++        {
++            /* The syscall bootstrap (init_syscall_frame, on the thread's first
++             * kernel request) may have snapshotted the WoW stack into the
++             * initial i386 Esp before this allocated it: the ~0 placeholder
++             * leaves Esp in the unmapped top of the 4G space and the thread
++             * runs on exception-recovered writes to it. Repair the snapshot. */
++            struct thread_data *self = get_thread_data();
++            I386_CONTEXT *i386 = (self && self->teb == teb) ? get_cpu_area( self, IMAGE_FILE_MACHINE_I386 ) : NULL;
++            if (i386 && i386->Esp >= 0xffff0000UL)
++            {
++                ERR( "wow Esp repaired: %lx -> %lx\n",
++                     (unsigned long)i386->Esp, (unsigned long)PtrToUlong( stack.StackBase ) - 16 );
++                i386->Esp = PtrToUlong( stack.StackBase ) - 16;
++            }
++        }
+         wow_teb->Tib.StackLimit = PtrToUlong( stack.StackLimit );
+         wow_teb->DeallocationStack = PtrToUlong( stack.DeallocationStack );
+ #else
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index dfbaa441..eeff3712 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5096,6 +5096,27 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct
+ }
+ 
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++/***********************************************************************
++ *           is_ro_stack_page
++ *
++ * Whether a faulting address sits in a committed write-protected page
++ * inside its own wow64 stack - a packer stub VirtualProtect'ed the page
++ * holding its on-stack code (read-only is enough under FEX: guest code is
++ * fetched as data) and then pushes into its locals above it, a full SEH
++ * round trip per store.
++ */
++static BOOL is_ro_stack_page( struct thread_data *data, void *addr, char *host_page )
++{
++    BYTE pvprot = get_page_vprot( ROUND_ADDR( addr, page_mask ) );
++    struct thread_stack_info stack_info;
++    return (pvprot & VPROT_COMMITTED) &&
++           !(pvprot & (VPROT_WRITE | VPROT_WRITECOPY | VPROT_GUARD)) &&
++           is_inside_thread_stack( data, host_page, &stack_info );
++}
++#endif
++
++
+ /***********************************************************************
+  *           virtual_handle_fault
+  */
+@@ -5119,6 +5140,62 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+     }
+ #endif
+ 
++    /* Win9x-era programs park the main thread's stack at the very top of the
++     * 4G space (the 9x loader's convention) and set Esp there without ever
++     * allocating it (AquaMark3's startup is one). Map the pages on demand,
++     * like a stack grow: the 32-bit process cannot see above its wow limit,
++     * so nothing else lives there. Only when the guest's Esp is actually
++     * parked up there - a running thread storing into the top region as
++     * data (SEH structures, Win9x-isms) must NOT rebase the TEB stack:
++     * NtRaiseException then rejects every frame in the real stack. */
++    if (err == EXCEPTION_WRITE_FAULT && (ULONG_PTR)addr >= 0xffff0000UL &&
++        (ULONG_PTR)addr < 0x100000000UL && !vprot && is_wow64())
++    {
++        unsigned int *i386 = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 );
++        unsigned int esp = i386 ? i386[0xC4/4] : 0;
++        if (!map_fixed_area( (void *)0xfff00000UL, 0x100000, PROT_READ | PROT_WRITE ))
++        {
++            WOW_TEB *wow_teb = get_wow_teb( data->teb );
++            set_page_vprot( (void *)0xfff00000UL, 0x100000, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
++            /* The TEB must describe the stack it now runs on, or NtRaiseException
++             * refuses to dispatch its frames ("not in stack limits"). Only when
++             * Esp is parked up there; a data write from a thread running on the
++             * real stack must not move it. */
++            /* Require a sane parked context: Esp up there AND the guest Eip in
++             * app code. A zeroed/wrapped Esp (exception-path corruption)
++             * must not rebase a low-stack thread's TEB. */
++            if (esp >= 0xffff0000UL && i386 && (i386[0xB8/4] & 0x80000000) == 0 &&
++                wow_teb && wow_teb->DeallocationStack < 0xffff0000UL)
++            {
++                wow_teb->DeallocationStack = 0xfff00000UL;
++                wow_teb->Tib.StackLimit = 0xfffff000UL;
++                wow_teb->Tib.StackBase = 0xfffffff8UL;
++                ERR( "wow64: program stack moved to the top of the 4G space (was %lx-%lx)\n",
++                     (unsigned long)wow_teb->Tib.StackLimit, (unsigned long)wow_teb->Tib.StackBase );
++            }
++            TRACE( "wow64 top-of-4G stack page %p mapped on demand\n", page );
++            mutex_unlock( &virtual_mutex );
++            rec->ExceptionCode = STATUS_SUCCESS;
++            return STATUS_SUCCESS;
++        }
++    }
++
++    /* The emulator's arena: reserved-but-writable pages the emulator
++     * touches during module loading, expecting commit-on-demand (its
++     * OvercommitTracker only covers ranges it was told about). A read of
++     * such a page is an unhandled fault that kills the loader (fixtures
++     * die with no output, c00000bb-class). Commit the page on demand. */
++    if (err == EXCEPTION_READ_FAULT && (ULONG_PTR)addr >= 0x0000700000000000UL &&
++        (ULONG_PTR)addr < 0x0000800000000000UL &&
++        (vprot & VPROT_READ) && (vprot & VPROT_WRITE) && !(vprot & VPROT_COMMITTED))
++    {
++        set_page_vprot_bits( page, host_page_size, VPROT_COMMITTED, 0 );
++        mprotect_range( page, host_page_size, 0, 0 );
++        mutex_unlock( &virtual_mutex );
++        rec->ExceptionCode = STATUS_SUCCESS;
++        return STATUS_SUCCESS;
++    }
++
+     if (!is_inside_signal_stack( data, stack ) && (vprot & VPROT_GUARD))
+     {
+         struct thread_stack_info stack_info;
+@@ -5161,6 +5238,36 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+             TRACE_(wx)( "%p: RX -> RW for write to %p\n", page, addr );
+             ret = STATUS_SUCCESS;
+         }
++        /* A packer stub running on the guest's own stack: it write-protects
++         * the page holding its on-stack code and still stores into its
++         * locals above it - each store a full SEH round trip, a million
++         * faults a minute. Grant the store physically - plain RW, no exec
++         * needed (the emulator fetches guest code as data) - and leave
++         * vprot alone so VirtualQuery keeps reporting what the app set. */
++        else if (is_wow64() && is_ro_stack_page( data, addr, page ))
++        {
++            if (!mprotect( page, host_page_size, PROT_READ | PROT_WRITE ))
++                ret = STATUS_SUCCESS;
++            else
++            {
++                struct file_view *view = find_view( page, host_page_size );
++                if (view && !(view->protect & VPROT_SYSTEM))
++                {
++                    void *tmp = mmap( NULL, host_page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
++                    if (tmp != MAP_FAILED)
++                    {
++                        memcpy( tmp, page, host_page_size );
++                        if (mmap( page, host_page_size, PROT_READ | PROT_WRITE,
++                                  MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0 ) == page)
++                        {
++                            memcpy( page, tmp, host_page_size );
++                            ret = STATUS_SUCCESS;
++                        }
++                        munmap( tmp, host_page_size );
++                    }
++                }
++            }
++        }
+         else
+ #endif
+         /* ignore fault if page is writable now */
+@@ -5350,11 +5457,21 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
+ 
+     if (stack < stack_info.start + host_page_size)
+     {
+-        /* stack overflow on last page, unrecoverable */
+-        UINT diff = stack_info.start + host_page_size - stack;
+-        ERR( "stack overflow %u bytes addr %p stack %p (%p-%p-%p)\n",
+-             diff, rec->ExceptionAddress, stack, stack_info.start, stack_info.limit, stack_info.end );
+-        abort_thread(1);
++        if (stack < stack_info.start)
++        {
++            /* below the whole stack: unrecoverable */
++            UINT diff = stack_info.start - stack;
++            ERR( "stack overflow %u bytes addr %p stack %p (%p-%p-%p)\n",
++                 diff, rec->ExceptionAddress, stack, stack_info.start, stack_info.limit, stack_info.end );
++            abort_thread(1);
++        }
++        /* The frame still fits in the stack's first mapped page. Windows
++         * delivers a stack-overflow exception here, which the application's
++         * SEH can unwind and recover from; WoW64's translated code faults
++         * with its stack pointer that low (the emulator's frames share the
++         * guest stack), so aborting kills programs that Windows runs. */
++        rec->ExceptionCode = STATUS_STACK_OVERFLOW;
++        rec->NumberParameters = 0;
+     }
+     else if (stack < stack_info.limit)
+     {
