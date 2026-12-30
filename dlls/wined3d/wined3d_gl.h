@@ -421,13 +421,15 @@ static inline bool wined3d_fence_supported(const struct wined3d_gl_info *gl_info
     return gl_info->supported[ARB_SYNC] || gl_info->supported[NV_FENCE] || gl_info->supported[APPLE_FENCE];
 }
 
-/* Checking of API calls */
+/* Checking of API calls. glGetError() after every call is slow, in particular with Apple's
+ * OpenGL, so don't do that only because error messages are on by default.
+ * Use WINEDEBUG=warn+d3d to get the checks. */
 /* --------------------- */
 #ifndef WINE_NO_DEBUG_MSGS
 #define checkGLcall(A)                                              \
     do                                                              \
     {                                                               \
-        if (__WINE_IS_DEBUG_ON(_ERR, &__wine_dbch_d3d)              \
+        if (__WINE_IS_DEBUG_ON(_WARN, &__wine_dbch_d3d)              \
                 && !gl_info->supported[ARB_DEBUG_OUTPUT])           \
             wined3d_check_gl_call(gl_info, __FILE__, __LINE__, A);  \
     } while(0)
