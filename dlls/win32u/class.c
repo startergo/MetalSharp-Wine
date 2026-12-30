@@ -1069,6 +1069,7 @@ ATOM get_builtin_class_atom( enum ntuser_client_procs proc )
  */
 static void register_builtin( enum ntuser_client_procs proc )
 {
+    static pthread_mutex_t builtin_mutex = PTHREAD_MUTEX_INITIALIZER;
     struct builtin_class_descr *descr = builtin_classes + proc;
     UNICODE_STRING name, version = { .Length = 0 };
     WCHAR nameW[64];
@@ -1090,8 +1091,13 @@ static void register_builtin( enum ntuser_client_procs proc )
     asciiz_to_unicode( nameW, descr->name );
     RtlInitUnicodeString( &name, nameW );
 
-    if ((descr->atom = NtUserRegisterClassExWOW( &class, &name, &version, NULL, MAKE_FNID(proc), 0, NULL ))) return;
-    if (class.hCursor) NtUserDestroyCursor( class.hCursor, 0 );
+    /* another thread may have registered the class while the cursor was loading */
+    pthread_mutex_lock( &builtin_mutex );
+    if (!descr->atom)
+        descr->atom = NtUserRegisterClassExWOW( &class, &name, &version, NULL, MAKE_FNID(proc), 0, NULL );
+    pthread_mutex_unlock( &builtin_mutex );
+
+    if (!descr->atom && class.hCursor) NtUserDestroyCursor( class.hCursor, 0 );
 }
 
 static void register_builtins(void)
@@ -1113,8 +1119,14 @@ static void register_builtins(void)
  */
 void register_builtin_classes(void)
 {
-    static pthread_once_t init_once = PTHREAD_ONCE_INIT;
-    pthread_once( &init_once, register_builtins );
+    static LONG registered;
+
+    /* Don't make other threads wait for the first one, as pthread_once() would: loading
+     * the cursors calls back into PE code, which may need the loader lock that a thread
+     * creating its desktop window while loading a DLL already holds. */
+    if (InterlockedCompareExchange( &registered, 0, 0 )) return;
+    register_builtins();
+    InterlockedExchange( &registered, 1 );
 }
 
 /***********************************************************************
