@@ -1,0 +1,152 @@
+From 31999e5c94090482b3f4b3d3d4039676b3edba36 Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:15:25 +0000
+Subject: [PATCH] winemac.drv: Keep win32u's internal GL contexts attached to
+ their view.
+
+With emulated display modes, win32u draws the program's framebuffer to the
+window for each frame with an internal context, which is current without a
+drawable before and after that. Each time the driver detached the context from
+its view and attached it again, waiting for the main thread to do it. In 3DMark
+Vantage's second test the render thread spent 36 to 54% of its time in swaps,
+nearly all of it waiting for that.
+---
+ dlls/winemac.drv/cocoa_opengl.h |  2 ++
+ dlls/winemac.drv/cocoa_opengl.m | 22 +++++++++++++++++++---
+ dlls/winemac.drv/macdrv_cocoa.h |  1 +
+ dlls/winemac.drv/opengl.c       | 18 ++++++++++++++++--
+ 4 files changed, 38 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/winemac.drv/cocoa_opengl.h b/dlls/winemac.drv/cocoa_opengl.h
+index c90d8149..7af1aea0 100644
+--- a/dlls/winemac.drv/cocoa_opengl.h
++++ b/dlls/winemac.drv/cocoa_opengl.h
+@@ -26,11 +26,13 @@ @interface WineOpenGLContext : NSOpenGLContext
+     NSView* latentView;
+     BOOL needsUpdate;
+     BOOL needsReattach;
++    BOOL keepsView;
+ 
+     GLint backing_size[2];
+ }
+ 
+ @property BOOL needsUpdate;
+ @property BOOL needsReattach;
++@property BOOL keepsView;    /* stay attached to the view while used without one */
+ 
+ @end
+diff --git a/dlls/winemac.drv/cocoa_opengl.m b/dlls/winemac.drv/cocoa_opengl.m
+index b5a8f6b9..09d9727c 100644
+--- a/dlls/winemac.drv/cocoa_opengl.m
++++ b/dlls/winemac.drv/cocoa_opengl.m
+@@ -41,7 +41,7 @@ - (void) wine_updateBackingSize:(const CGSize*)size;
+ 
+ @implementation WineOpenGLContext
+ @dynamic view;
+-@synthesize latentView, needsUpdate, needsReattach;
++@synthesize latentView, needsUpdate, needsReattach, keepsView;
+ 
+     - (void) dealloc
+     {
+@@ -228,6 +228,22 @@ void macdrv_dispose_opengl_context(WineOpenGLContext *context)
+ }
+ }
+ 
++/***********************************************************************
++ *              macdrv_set_opengl_context_keeps_view
++ *
++ * Detaching a context from its view and attaching it again both wait for the
++ * main thread. A context that keeps its view stays attached when it is made
++ * current without one, or stops being current, until it gets another view or
++ * is disposed of.
++ */
++void macdrv_set_opengl_context_keeps_view(WineOpenGLContext *context, bool keeps_view)
++{
++@autoreleasepool
++{
++    context.keepsView = keeps_view;
++}
++}
++
+ /***********************************************************************
+  *              macdrv_make_context_current
+  */
+@@ -276,11 +292,11 @@ void macdrv_make_context_current(WineOpenGLContext *context, WineContentView *vi
+         if ([currentContext isKindOfClass:[WineOpenGLContext class]])
+         {
+             [WineOpenGLContext clearCurrentContext];
+-            if (currentContext != context)
++            if (currentContext != context && !currentContext.keepsView)
+                 [currentContext removeFromViews:YES];
+         }
+ 
+-        if (context)
++        if (context && !context.keepsView)
+             [context removeFromViews:YES];
+     }
+ }
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index bdffbda7..77171069 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -652,6 +652,7 @@ extern void macdrv_get_input_source_info(CFDataRef* uchr,CGEventSourceKeyboardTy
+ extern WineOpenGLContext *macdrv_create_opengl_context(void* cglctx);
+ extern void macdrv_dispose_opengl_context(WineOpenGLContext *context);
+ extern void macdrv_make_context_current(WineOpenGLContext *context, WineContentView *view, CGRect r);
++extern void macdrv_set_opengl_context_keeps_view(WineOpenGLContext *context, bool keeps_view);
+ extern void macdrv_update_opengl_context(WineOpenGLContext *context);
+ extern void macdrv_flush_opengl_context(WineOpenGLContext *context);
+ extern void macdrv_present_opengl_front_buffer(WineOpenGLContext *context);
+diff --git a/dlls/winemac.drv/opengl.c b/dlls/winemac.drv/opengl.c
+index 273c9a4d..48ee06bf 100644
+--- a/dlls/winemac.drv/opengl.c
++++ b/dlls/winemac.drv/opengl.c
+@@ -48,6 +48,7 @@ struct macdrv_context
+     struct opengl_context   base;
+     WineOpenGLContext      *context;
+     int                     swap_interval;
++    BOOL                    keeps_view;
+ };
+ 
+ static struct macdrv_context *macdrv_context_from_opengl_context(struct opengl_context *base)
+@@ -1166,8 +1167,11 @@ static void macdrv_context_select_drawable(struct macdrv_context *context, struc
+         return;
+     }
+ 
+-    if (CGLIsEnabled(context->base.host_context, kCGLCESurfaceBackingSize, &enabled) != kCGLNoError) enabled = 0;
+-    if (enabled) CGLDisable(context->base.host_context, kCGLCESurfaceBackingSize);
++    if (!context->keeps_view)
++    {
++        if (CGLIsEnabled(context->base.host_context, kCGLCESurfaceBackingSize, &enabled) != kCGLNoError) enabled = 0;
++        if (enabled) CGLDisable(context->base.host_context, kCGLCESurfaceBackingSize);
++    }
+     macdrv_make_context_current(context->context, NULL, CGRectNull);
+ }
+ 
+@@ -1946,6 +1950,14 @@ static BOOL macdrv_context_activate(struct opengl_context *base, struct opengl_d
+ 
+     if (NtCurrentTeb()->glReserved2) funcs->p_glFlush();
+ 
++    /* The internal contexts of win32u only draw to a view to show an emulated framebuffer. They do that
++     * for every frame, and are used without a drawable in between. */
++    if (!context->keeps_view && !base->client_context)
++    {
++        context->keeps_view = TRUE;
++        macdrv_set_opengl_context_keeps_view(context->context, true);
++    }
++
+     /* set the context current before selecting the view, preventing incorrect modification of the context viewport */
+     CGLSetCurrentContext(context->base.host_context);
+     macdrv_context_select_drawable(context, draw);
+@@ -2426,6 +2438,8 @@ static BOOL macdrv_cleanup_thread(void)
+     struct macdrv_context *context;
+ 
+     if (!(context = macdrv_context_from_opengl_context(NtCurrentTeb()->glReserved2))) return TRUE;
++    context->keeps_view = FALSE;
++    macdrv_set_opengl_context_keeps_view(context->context, false);
+     macdrv_context_select_drawable(context, NULL);
+     CGLSetCurrentContext(NULL);
+     return TRUE;
+-- 
+2.43.0
+

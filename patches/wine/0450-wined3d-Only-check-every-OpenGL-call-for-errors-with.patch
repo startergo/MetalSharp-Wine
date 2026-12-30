@@ -1,0 +1,38 @@
+From 7b73497db306aa10df7a92dffccd0013004e2faa Mon Sep 17 00:00:00 2001
+From: startergo <7897244+startergo@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:15:25 +0000
+Subject: [PATCH] wined3d: Only check every OpenGL call for errors with
+ WINEDEBUG=warn+d3d.
+
+Error messages are on by default, and without ARB_debug_output (macOS) that
+made wined3d call glGetError() after nearly every GL call. 3DMark Vantage runs
+19 to 32% faster on macOS with the error messages off.
+---
+ dlls/wined3d/wined3d_gl.h | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/wined3d/wined3d_gl.h b/dlls/wined3d/wined3d_gl.h
+index 3a67b239..c48769e3 100644
+--- a/dlls/wined3d/wined3d_gl.h
++++ b/dlls/wined3d/wined3d_gl.h
+@@ -421,13 +421,15 @@ static inline bool wined3d_fence_supported(const struct wined3d_gl_info *gl_info
+     return gl_info->supported[ARB_SYNC] || gl_info->supported[NV_FENCE] || gl_info->supported[APPLE_FENCE];
+ }
+ 
+-/* Checking of API calls */
++/* Checking of API calls. glGetError() after every call is slow, in particular with Apple's
++ * OpenGL, so don't do that only because error messages are on by default.
++ * Use WINEDEBUG=warn+d3d to get the checks. */
+ /* --------------------- */
+ #ifndef WINE_NO_DEBUG_MSGS
+ #define checkGLcall(A)                                              \
+     do                                                              \
+     {                                                               \
+-        if (__WINE_IS_DEBUG_ON(_ERR, &__wine_dbch_d3d)              \
++        if (__WINE_IS_DEBUG_ON(_WARN, &__wine_dbch_d3d)              \
+                 && !gl_info->supported[ARB_DEBUG_OUTPUT])           \
+             wined3d_check_gl_call(gl_info, __FILE__, __LINE__, A);  \
+     } while(0)
+-- 
+2.43.0
+
