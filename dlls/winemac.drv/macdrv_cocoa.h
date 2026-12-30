@@ -652,6 +652,7 @@ extern bool macdrv_set_pasteboard_data(CFStringRef type, CFDataRef data, WineWin
 extern WineOpenGLContext *macdrv_create_opengl_context(void* cglctx);
 extern void macdrv_dispose_opengl_context(WineOpenGLContext *context);
 extern void macdrv_make_context_current(WineOpenGLContext *context, WineContentView *view, CGRect r);
+extern void macdrv_set_opengl_context_keeps_view(WineOpenGLContext *context, bool keeps_view);
 extern void macdrv_update_opengl_context(WineOpenGLContext *context);
 extern void macdrv_flush_opengl_context(WineOpenGLContext *context);
 extern void macdrv_present_opengl_front_buffer(WineOpenGLContext *context);

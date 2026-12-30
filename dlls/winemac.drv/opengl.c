@@ -48,6 +48,7 @@ struct macdrv_context
     struct opengl_context   base;
     WineOpenGLContext      *context;
     int                     swap_interval;
+    BOOL                    keeps_view;
 };
 
 static struct macdrv_context *macdrv_context_from_opengl_context(struct opengl_context *base)
@@ -1166,8 +1167,11 @@ static void macdrv_context_select_drawable(struct macdrv_context *context, struc
         return;
     }
 
-    if (CGLIsEnabled(context->base.host_context, kCGLCESurfaceBackingSize, &enabled) != kCGLNoError) enabled = 0;
-    if (enabled) CGLDisable(context->base.host_context, kCGLCESurfaceBackingSize);
+    if (!context->keeps_view)
+    {
+        if (CGLIsEnabled(context->base.host_context, kCGLCESurfaceBackingSize, &enabled) != kCGLNoError) enabled = 0;
+        if (enabled) CGLDisable(context->base.host_context, kCGLCESurfaceBackingSize);
+    }
     macdrv_make_context_current(context->context, NULL, CGRectNull);
 }
 
@@ -1946,6 +1950,14 @@ static BOOL macdrv_context_activate(struct opengl_context *base, struct opengl_d
 
     if (NtCurrentTeb()->glReserved2) funcs->p_glFlush();
 
+    /* The internal contexts of win32u only draw to a view to show an emulated framebuffer. They do that
+     * for every frame, and are used without a drawable in between. */
+    if (!context->keeps_view && !base->client_context)
+    {
+        context->keeps_view = TRUE;
+        macdrv_set_opengl_context_keeps_view(context->context, true);
+    }
+
     /* set the context current before selecting the view, preventing incorrect modification of the context viewport */
     CGLSetCurrentContext(context->base.host_context);
     macdrv_context_select_drawable(context, draw);
@@ -2426,6 +2438,8 @@ static BOOL macdrv_cleanup_thread(void)
     struct macdrv_context *context;
 
     if (!(context = macdrv_context_from_opengl_context(NtCurrentTeb()->glReserved2))) return TRUE;
+    context->keeps_view = FALSE;
+    macdrv_set_opengl_context_keeps_view(context->context, false);
     macdrv_context_select_drawable(context, NULL);
     CGLSetCurrentContext(NULL);
     return TRUE;

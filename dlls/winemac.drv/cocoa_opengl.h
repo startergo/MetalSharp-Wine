@@ -26,11 +26,13 @@
     NSView* latentView;
     BOOL needsUpdate;
     BOOL needsReattach;
+    BOOL keepsView;
 
     GLint backing_size[2];
 }
 
 @property BOOL needsUpdate;
 @property BOOL needsReattach;
+@property BOOL keepsView;    /* stay attached to the view while used without one */
 
 @end

@@ -41,7 +41,7 @@
 
 @implementation WineOpenGLContext
 @dynamic view;
-@synthesize latentView, needsUpdate, needsReattach;
+@synthesize latentView, needsUpdate, needsReattach, keepsView;
 
     - (void) dealloc
     {
@@ -229,6 +229,22 @@ void macdrv_dispose_opengl_context(WineOpenGLContext *context)
 }
 
 /***********************************************************************
+ *              macdrv_set_opengl_context_keeps_view
+ *
+ * Detaching a context from its view and attaching it again both wait for the
+ * main thread. A context that keeps its view stays attached when it is made
+ * current without one, or stops being current, until it gets another view or
+ * is disposed of.
+ */
+void macdrv_set_opengl_context_keeps_view(WineOpenGLContext *context, bool keeps_view)
+{
+@autoreleasepool
+{
+    context.keepsView = keeps_view;
+}
+}
+
+/***********************************************************************
  *              macdrv_make_context_current
  */
 void macdrv_make_context_current(WineOpenGLContext *context, WineContentView *view, CGRect r)
@@ -276,11 +292,11 @@ void macdrv_make_context_current(WineOpenGLContext *context, WineContentView *vi
         if ([currentContext isKindOfClass:[WineOpenGLContext class]])
         {
             [WineOpenGLContext clearCurrentContext];
-            if (currentContext != context)
+            if (currentContext != context && !currentContext.keepsView)
                 [currentContext removeFromViews:YES];
         }
 
-        if (context)
+        if (context && !context.keepsView)
             [context removeFromViews:YES];
     }
 }
